@@ -124,10 +124,17 @@ export function formatApprovalPrompt(request: ApprovalRequest, code: string, tim
 }
 
 function approvalDetail(request: ApprovalRequest): string {
-  const call = request.callId === undefined
-    ? undefined
-    : [...request.agent.session.snapshotEvents()].reverse().find(event => event.type === 'tool/call'
-        && event.data.callId === request.callId)
+  const events = request.agent.session.snapshotEvents()
+  let call: (typeof events)[number] | undefined
+  if (request.callId !== undefined) {
+    for (let index = events.length - 1; index >= 0; index -= 1) {
+      const event = events[index]
+      if (event?.type === 'tool/call' && event.data.callId === request.callId) {
+        call = event
+        break
+      }
+    }
+  }
   if (call?.type === 'tool/call') {
     try {
       const parsed: unknown = JSON.parse(call.data.arguments)
@@ -139,7 +146,11 @@ function approvalDetail(request: ApprovalRequest): string {
     }
     if (call.data.arguments.trim()) return truncateUtf8(call.data.arguments, 2_000, '\n[参数已截断]')
   }
-  return truncateUtf8(request.reason?.trim() || '未提供操作说明。', 2_000, '\n[说明已截断]')
+  const fallback = request.reason?.trim()
+    || request.displayReason?.['zh']?.trim()
+    || request.displayReason?.en?.trim()
+    || '未提供操作说明。'
+  return truncateUtf8(fallback, 2_000, '\n[说明已截断]')
 }
 
 function approvalKey(conversationId: string, code: string): string {

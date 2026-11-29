@@ -140,4 +140,29 @@ describe('inboundContent', () => {
     }, message)
     expect((blocks[0] as { text: string }).text).toContain('Quoted WeCom file received')
   })
+
+  it('notes dropped images beyond maxImagesPerMessage and skips image items without url', async () => {
+    const ref = { attachmentId: 'sha256:one', mediaType: 'image/png', bytes: PNG.length, width: 1, height: 1 }
+    const downloadFile = vi.fn(async () => ({ buffer: PNG, filename: 'one.png' }))
+    const ctx = {
+      attachments: {
+        imageLimits: { maxImagesPerMessage: 1, maxMessageImageBytes: 10_000, maxImageBytes: 10_000 },
+        saveImage: vi.fn(async () => ref),
+      },
+    } as never
+
+    const blocks = await inboundContent(ctx, testConfig(), { downloadFile }, {
+      msgid: 'm-limit', aibotid: 'bot', chattype: 'single', from: { userid: 'u1' },
+      msgtype: 'mixed',
+      mixed: { msg_item: [
+        { msgtype: 'image', image: { url: '' } },
+        { msgtype: 'image', image: { url: 'https://wecom.test/1' } },
+        { msgtype: 'image', image: { url: 'https://wecom.test/2' } },
+      ] },
+    } as never)
+
+    expect(downloadFile).toHaveBeenCalledTimes(1)
+    expect((blocks[0] as { text: string }).text).toContain('1 additional WeCom image(s) omitted')
+    expect(blocks).toHaveLength(2)
+  })
 })

@@ -42,6 +42,15 @@ describe('WeCom approval commands', () => {
     expect(prompt).toContain('30 秒')
   })
 
+  it('falls back to localized displayReason when reason and tool/call are absent', () => {
+    const fallbackPrompt = formatApprovalPrompt({
+      agent: { session: { snapshotEvents: () => [] } },
+      toolName: 'edit_file',
+      displayReason: { en: 'Edit config file', zh: '修改配置文件' },
+    } as never, '654321', 15_000)
+    expect(fallbackPrompt).toContain('edit_file 请求执行：修改配置文件')
+  })
+
   it('accepts one decision only from the originating conversation', async () => {
     const registry = new WeComApprovalRegistry(1_000)
     let prompt = ''

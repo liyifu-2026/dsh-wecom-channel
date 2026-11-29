@@ -1,7 +1,6 @@
 // src/bridge.ts
 import { createHash as createHash3 } from "crypto";
-import { readFile as readFile2 } from "fs/promises";
-import { isAbsolute as isAbsolute3 } from "path";
+import { isAbsolute as isAbsolute4 } from "path";
 import { credentialRef } from "@deepseek-ai/dsh-credentials";
 import {
   generateReqId,
@@ -15,9 +14,9 @@ import { randomInt } from "crypto";
 
 // src/util.ts
 import { createHash } from "crypto";
-import { appendFileSync } from "fs";
+import { appendFileSync, mkdirSync } from "fs";
 import { homedir } from "os";
-import { join } from "path";
+import { isAbsolute, join, relative, sep } from "path";
 function sessionIdFor(accountId, message) {
   const scope = message.chattype === "group" ? "group" : "single";
   const peer = scope === "group" ? message.chatid : message.from.userid;
@@ -34,7 +33,8 @@ function truncateUtf8(text, maxBytes, suffix = "\n\n[\u56DE\u590D\u5DF2\u622A\u6
   const normalized = text.trim();
   if (Buffer.byteLength(normalized) <= maxBytes) return normalized;
   const suffixBytes = Buffer.byteLength(suffix);
-  const available = Math.max(0, maxBytes - suffixBytes);
+  const useSuffix = suffixBytes <= maxBytes;
+  const available = useSuffix ? maxBytes - suffixBytes : Math.max(0, maxBytes);
   let result = "";
   let bytes = 0;
   for (const codePoint of normalized) {
@@ -43,7 +43,17 @@ function truncateUtf8(text, maxBytes, suffix = "\n\n[\u56DE\u590D\u5DF2\u622A\u6
     result += codePoint;
     bytes += size;
   }
-  return result + (suffixBytes <= maxBytes ? suffix : "");
+  return useSuffix ? result + suffix : result;
+}
+function isOutsidePath(root, candidate) {
+  const pathFromRoot = relative(root, candidate);
+  return pathFromRoot === ".." || pathFromRoot.startsWith(`..${sep}`) || isAbsolute(pathFromRoot);
+}
+function hasErrorCode(error, code) {
+  return typeof error === "object" && error !== null && "code" in error && error.code === code;
+}
+function toBuffer(data) {
+  return Buffer.isBuffer(data) ? data : Buffer.from(data.buffer, data.byteOffset, data.byteLength);
 }
 async function withTimeout(task, timeoutMs, label) {
   let timer;
@@ -78,12 +88,14 @@ var SeenMessageIds = class {
 };
 function logChannelError(context, error) {
   try {
+    const dir = join(homedir(), ".dsh");
+    mkdirSync(dir, { recursive: true, mode: 448 });
     const detail = error instanceof Error ? error.stack ?? error.message : String(error);
     appendFileSync(
-      join(homedir(), ".dsh", "wecom-channel-errors.log"),
+      join(dir, "wecom-channel-errors.log"),
       `${(/* @__PURE__ */ new Date()).toISOString()} ${context}: ${detail}
 `,
-      "utf8"
+      { encoding: "utf8", mode: 384 }
     );
   } catch {
   }
@@ -181,7 +193,17 @@ function formatApprovalPrompt(request, code, timeoutMs) {
   ].join("\n");
 }
 function approvalDetail(request) {
-  const call = request.callId === void 0 ? void 0 : [...request.agent.session.snapshotEvents()].reverse().find((event) => event.type === "tool/call" && event.data.callId === request.callId);
+  const events = request.agent.session.snapshotEvents();
+  let call;
+  if (request.callId !== void 0) {
+    for (let index = events.length - 1; index >= 0; index -= 1) {
+      const event = events[index];
+      if (event?.type === "tool/call" && event.data.callId === request.callId) {
+        call = event;
+        break;
+      }
+    }
+  }
   if (call?.type === "tool/call") {
     try {
       const parsed = JSON.parse(call.data.arguments);
@@ -192,7 +214,8 @@ function approvalDetail(request) {
     }
     if (call.data.arguments.trim()) return truncateUtf8(call.data.arguments, 2e3, "\n[\u53C2\u6570\u5DF2\u622A\u65AD]");
   }
-  return truncateUtf8(request.reason?.trim() || "\u672A\u63D0\u4F9B\u64CD\u4F5C\u8BF4\u660E\u3002", 2e3, "\n[\u8BF4\u660E\u5DF2\u622A\u65AD]");
+  const fallback = request.reason?.trim() || request.displayReason?.["zh"]?.trim() || request.displayReason?.en?.trim() || "\u672A\u63D0\u4F9B\u64CD\u4F5C\u8BF4\u660E\u3002";
+  return truncateUtf8(fallback, 2e3, "\n[\u8BF4\u660E\u5DF2\u622A\u65AD]");
 }
 function approvalKey(conversationId, code) {
   return conversationId + "\0" + code;
@@ -204,34 +227,37 @@ function isRecord(value) {
 // src/conversations.ts
 import { createUserMessage } from "@deepseek-ai/dsh-llm";
 import { SessionId } from "@deepseek-ai/dsh-session";
+import {
+  SessionAlreadyExistsError,
+  SessionPersistenceNotFoundError
+} from "@deepseek-ai/dsh-session-persistence";
 import { defineTool } from "@deepseek-ai/dsh-tools";
 
 // src/inbound-file.ts
 import { createHash as createHash2 } from "crypto";
 import { chmod, mkdir, readFile, realpath, writeFile } from "fs/promises";
-import { isAbsolute, join as join2, relative, sep } from "path";
+import { isAbsolute as isAbsolute2, join as join2 } from "path";
 var MAX_STORED_FILENAME_BYTES = 180;
-function isExists(error) {
-  return typeof error === "object" && error !== null && "code" in error && error.code === "EEXIST";
-}
-function isOutside(root, candidate) {
-  const pathFromRoot = relative(root, candidate);
-  return pathFromRoot === ".." || pathFromRoot.startsWith(`..${sep}`) || isAbsolute(pathFromRoot);
-}
+var WINDOWS_RESERVED_NAME = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/iu;
 function safeFilename(filename, digest) {
   const leaf = (filename ?? "").replaceAll("\\", "/").split("/").at(-1)?.trim() ?? "";
-  const cleaned = leaf.replace(/[\u0000-\u001f\u007f<>:"|?*]/gu, "_").replace(/[. ]+$/u, "");
+  let cleaned = leaf.replace(/[\u0000-\u001f\u007f<>:"|?*]/gu, "_").replace(/[. ]+$/u, "");
+  if (WINDOWS_RESERVED_NAME.test(cleaned)) cleaned = `_${cleaned}`;
   const fallback = `wecom-file-${digest.slice(0, 12)}.bin`;
   const source = cleaned.length === 0 || cleaned === "." || cleaned === ".." ? fallback : cleaned;
   let bounded = "";
+  let bytes = 0;
   for (const codePoint of source) {
-    if (Buffer.byteLength(bounded + codePoint) > MAX_STORED_FILENAME_BYTES) break;
+    const size = Buffer.byteLength(codePoint);
+    if (bytes + size > MAX_STORED_FILENAME_BYTES) break;
     bounded += codePoint;
+    bytes += size;
   }
-  return bounded || fallback;
+  const finalName = bounded.replace(/[. ]+$/u, "");
+  return finalName.length === 0 || finalName === "." || finalName === ".." ? fallback : finalName;
 }
 async function saveInboundFile(root, conversationId, data, filename, maxBytes) {
-  if (!isAbsolute(root)) throw new Error(`wecom-channel: inboundFileDirectory must be absolute, got ${JSON.stringify(root)}`);
+  if (!isAbsolute2(root)) throw new Error(`wecom-channel: inboundFileDirectory must be absolute, got ${JSON.stringify(root)}`);
   if (data.byteLength > maxBytes) {
     throw new Error(`WeCom file is ${data.byteLength} bytes; configured inbound limit is ${maxBytes} bytes`);
   }
@@ -243,7 +269,7 @@ async function saveInboundFile(root, conversationId, data, filename, maxBytes) {
   const directory = join2(canonicalRoot, conversationKey, digest);
   await mkdir(directory, { recursive: true, mode: 448 });
   const canonicalDirectory = await realpath(directory);
-  if (isOutside(canonicalRoot, canonicalDirectory)) {
+  if (isOutsidePath(canonicalRoot, canonicalDirectory)) {
     throw new Error("wecom-channel: inbound file directory resolves outside its configured root");
   }
   await chmod(canonicalDirectory, 448);
@@ -252,7 +278,7 @@ async function saveInboundFile(root, conversationId, data, filename, maxBytes) {
   try {
     await writeFile(path, data, { flag: "wx", mode: 384 });
   } catch (error) {
-    if (!isExists(error)) throw error;
+    if (!hasErrorCode(error, "EEXIST")) throw error;
     const existing = await readFile(path);
     if (!existing.equals(data)) throw new Error("wecom-channel: existing inbound file does not match its content digest");
   }
@@ -268,6 +294,11 @@ async function inboundContent(ctx, config, client, message, includeImages = true
   collectMessageContent(message, textParts, images, files);
   collectQuotedContent(message, textParts, images, files);
   const selectedImages = images.slice(0, ctx.attachments.imageLimits.maxImagesPerMessage);
+  if (images.length > selectedImages.length) {
+    textParts.push(
+      `[Note: ${images.length - selectedImages.length} additional WeCom image(s) omitted due to the ${ctx.attachments.imageLimits.maxImagesPerMessage}-image per-message limit.]`
+    );
+  }
   const imageBlocks = [];
   let totalImageBytes = 0;
   for (const image of selectedImages) {
@@ -331,7 +362,7 @@ function collectMessageContent(message, text, images, files) {
       pushText(text, message.text?.content);
       break;
     case "image":
-      if (message.image !== void 0) images.push(message.image);
+      if (message.image?.url) images.push(message.image);
       break;
     case "mixed":
       collectMixed(message.mixed?.msg_item ?? [], text, images);
@@ -354,7 +385,7 @@ function collectQuotedContent(message, text, images, files) {
   const quote = message.quote;
   if (quote === void 0) return;
   if (quote.msgtype === "text") pushText(text, quote.text?.content, "[Quoted text]\n");
-  if (quote.msgtype === "image" && quote.image !== void 0) images.push(quote.image);
+  if (quote.msgtype === "image" && quote.image?.url) images.push(quote.image);
   if (quote.msgtype === "mixed") collectMixed(quote.mixed?.msg_item ?? [], text, images, "[Quoted text]\n");
   if (quote.msgtype === "voice") pushText(text, quote.voice?.content, "[Quoted voice transcription]\n");
   if (quote.msgtype === "file" && quote.file?.url) {
@@ -364,7 +395,7 @@ function collectQuotedContent(message, text, images, files) {
 function collectMixed(items, text, images, prefix = "") {
   for (const item of items) {
     if (item.msgtype === "text") pushText(text, item.text?.content, prefix);
-    if (item.msgtype === "image" && item.image !== void 0) images.push(item.image);
+    if (item.msgtype === "image" && item.image?.url) images.push(item.image);
   }
 }
 function pushText(target, value, prefix = "") {
@@ -378,47 +409,41 @@ function detectImageMediaType(data) {
   if (startsWith(data, [137, 80, 78, 71, 13, 10, 26, 10])) return "image/png";
   if (startsWith(data, [255, 216, 255])) return "image/jpeg";
   if (startsWith(data, [71, 73, 70, 56])) return "image/gif";
-  if (startsWith(data, [82, 73, 70, 70]) && data[8] === 87 && data[9] === 69 && data[10] === 66 && data[11] === 80) return "image/webp";
+  if (data.byteLength >= 12 && startsWith(data, [82, 73, 70, 70]) && data[8] === 87 && data[9] === 69 && data[10] === 66 && data[11] === 80) return "image/webp";
   throw new Error("WeCom image has an unsupported or unrecognized format");
 }
 function startsWith(data, prefix) {
-  return prefix.every((byte, index) => data[index] === byte);
+  return data.byteLength >= prefix.length && prefix.every((byte, index) => data[index] === byte);
 }
 
 // src/outbound-file.ts
-import { realpath as realpath2, stat } from "fs/promises";
-import { basename, isAbsolute as isAbsolute2, relative as relative2, resolve, sep as sep2 } from "path";
-function isMissing(error) {
-  return typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT";
-}
-function isOutside2(root, candidate) {
-  const pathFromRoot = relative2(root, candidate);
-  return pathFromRoot === ".." || pathFromRoot.startsWith(`..${sep2}`) || isAbsolute2(pathFromRoot);
-}
+import { open, realpath as realpath2, stat } from "fs/promises";
+import { basename, isAbsolute as isAbsolute3, resolve } from "path";
+var READ_CHUNK_BYTES = 64 * 1024;
 async function resolveOutboundFile(cwd, requestedPath, maxBytes) {
   if (requestedPath.trim().length === 0) throw new Error("wecom_send_file: path must not be empty");
   let root;
   try {
     root = await realpath2(cwd);
   } catch (error) {
-    if (isMissing(error)) throw new Error(`wecom_send_file: configured cwd does not exist: ${JSON.stringify(cwd)}`);
+    if (hasErrorCode(error, "ENOENT")) throw new Error(`wecom_send_file: configured cwd does not exist: ${JSON.stringify(cwd)}`);
     throw error;
   }
   const rootInfo = await stat(root);
   if (!rootInfo.isDirectory()) {
     throw new Error(`wecom_send_file: configured cwd is not a directory: ${JSON.stringify(cwd)}`);
   }
-  const unresolved = isAbsolute2(requestedPath) ? requestedPath : resolve(root, requestedPath);
+  const unresolved = isAbsolute3(requestedPath) ? requestedPath : resolve(root, requestedPath);
   let path;
   try {
     path = await realpath2(unresolved);
   } catch (error) {
-    if (isMissing(error)) {
+    if (hasErrorCode(error, "ENOENT")) {
       throw new Error(`wecom_send_file: file does not exist: ${JSON.stringify(requestedPath)}`);
     }
     throw error;
   }
-  if (isOutside2(root, path)) {
+  if (isOutsidePath(root, path)) {
     throw new Error(`wecom_send_file: file resolves outside configured cwd: ${JSON.stringify(requestedPath)}`);
   }
   const info = await stat(path);
@@ -427,6 +452,35 @@ async function resolveOutboundFile(cwd, requestedPath, maxBytes) {
     throw new Error(`wecom_send_file: file is ${info.size} bytes; configured limit is ${maxBytes} bytes`);
   }
   return { path, name: basename(path), bytes: info.size };
+}
+async function readOutboundFile(file, maxBytes) {
+  const handle = await open(file.path, "r");
+  try {
+    const info = await handle.stat();
+    if (!info.isFile()) {
+      throw new Error(`wecom_send_file: path is not a regular file: ${JSON.stringify(file.path)}`);
+    }
+    if (info.size > maxBytes) {
+      throw new Error(`wecom_send_file: file is ${info.size} bytes; configured limit is ${maxBytes} bytes`);
+    }
+    const chunks = [];
+    let total = 0;
+    while (true) {
+      const remainingBudget = maxBytes - total + 1;
+      const toRead = Math.min(READ_CHUNK_BYTES, remainingBudget);
+      const buf = Buffer.allocUnsafe(toRead);
+      const { bytesRead } = await handle.read(buf, 0, toRead, null);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+      if (total > maxBytes) {
+        throw new Error(`wecom_send_file: file exceeds configured limit of ${maxBytes} bytes`);
+      }
+      chunks.push(bytesRead === buf.byteLength ? buf : buf.subarray(0, bytesRead));
+    }
+    return chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, total);
+  } finally {
+    await handle.close();
+  }
 }
 
 // src/conversations.ts
@@ -447,10 +501,13 @@ var ConversationManager = class {
   generations = /* @__PURE__ */ new Map();
   approvals;
   persistedIds = /* @__PURE__ */ new Set();
+  disposed = false;
   /** Snapshot persisted identities once before accepting traffic. */
   async initialize() {
     const headers = await this.ctx.sessionPersistence.list();
-    this.persistedIds = new Set(headers.map((entry) => String(entry.header.id)));
+    this.persistedIds = new Set(
+      headers.map((entry) => String(entry.header?.id ?? "").trim()).filter(Boolean)
+    );
   }
   /** Process one inbound message after earlier work in the same WeCom conversation. */
   process(message, client, sendApprovalPrompt = () => Promise.reject(new Error("WeCom approval prompt sender is unavailable"))) {
@@ -477,39 +534,29 @@ var ConversationManager = class {
   /** Execute a registered Harness command against the current WeCom session. */
   executeCommand(message, line, sendApprovalPrompt = () => Promise.reject(new Error("WeCom approval prompt sender is unavailable"))) {
     const baseId = sessionIdFor(this.config.accountId, message);
-    return this.enqueue(baseId, async () => {
-      const id = this.currentSessionId(baseId);
-      const binding = await this.getOrCreate(id);
-      const agent = binding.agent;
-      await withTimeout(
-        agent.whenIdle(),
-        this.config.responseTimeoutMs,
-        "DeepSeek Harness conversation availability"
-      );
-      const start = agent.session.seq;
+    return this.enqueue(baseId, () => this.runScopedTurn(this.currentSessionId(baseId), message, sendApprovalPrompt, async (agent, start) => {
+      const deadline = Date.now() + this.config.responseTimeoutMs;
       const controller = new AbortController();
       const timer = setTimeout(() => {
         controller.abort(new Error(`DeepSeek Harness command timed out after ${this.config.responseTimeoutMs}ms`));
       }, this.config.responseTimeoutMs);
-      this.activeTurns.set(id, chatTarget(message));
-      const stopApprovalAnswerer = agent.ctx.on(
-        "approval/request",
-        (request) => this.approvals.request(id, request, sendApprovalPrompt),
-        { prepend: true }
-      );
       try {
         const execution = await this.ctx.commands.execute(agent, line, [], controller.signal);
         if (execution === void 0) return { execution, response: void 0 };
-        await withTimeout(agent.whenIdle(), this.config.responseTimeoutMs, "DeepSeek Harness command response");
+        const remainingMs = Math.max(1, deadline - Date.now());
+        try {
+          await withTimeout(agent.whenIdle(), remainingMs, "DeepSeek Harness command response");
+        } catch (error) {
+          this.cancelAgentOnTimeout(agent);
+          throw error;
+        }
         const events = agent.session.snapshotEvents(start);
-        const response = events.some((event) => event.type === "assistant/message") ? await this.collectReply(agent, events) : void 0;
+        const response = events.some((event) => event.type === "assistant/message") ? await this.collectReply(events) : void 0;
         return { execution, response };
       } finally {
-        stopApprovalAnswerer();
         clearTimeout(timer);
-        this.activeTurns.delete(id);
       }
-    });
+    }));
   }
   /** Cancel active work for one WeCom conversation. */
   cancel(message) {
@@ -528,7 +575,17 @@ var ConversationManager = class {
   }
   /** Dispose every bridge-owned Agent after queued message work settles. */
   async dispose() {
+    this.disposed = true;
     this.approvals.cancelAll();
+    for (const id of this.activeTurns.keys()) {
+      const agent = this.bindings.get(id)?.agent ?? this.ctx.agents.get(SessionId(id));
+      if (agent !== void 0 && agent.status !== "idle") {
+        try {
+          agent.cancel?.({ kind: "disposed" });
+        } catch {
+        }
+      }
+    }
     await Promise.allSettled(this.queues.values());
     await Promise.allSettled([...this.bindings.values()].map((binding) => binding.release()));
     this.bindings.clear();
@@ -536,8 +593,11 @@ var ConversationManager = class {
   }
   enqueue(baseId, operation) {
     const previous = this.queues.get(baseId) ?? Promise.resolve();
-    const current = previous.catch(() => void 0).then(operation);
-    const tracked = current.finally(() => {
+    const current = previous.catch(() => void 0).then(() => {
+      if (this.disposed) throw new Error("wecom-channel: conversation manager is disposed");
+      return operation();
+    });
+    const tracked = current.then(() => void 0, () => void 0).finally(() => {
       if (this.queues.get(baseId) === tracked) this.queues.delete(baseId);
     });
     this.queues.set(baseId, tracked);
@@ -562,10 +622,9 @@ var ConversationManager = class {
     this.generations.set(baseId, generation);
     return generation;
   }
-  async processNow(id, message, client, sendApprovalPrompt) {
+  async runScopedTurn(id, message, sendApprovalPrompt, action) {
     const binding = await this.getOrCreate(id);
     const agent = binding.agent;
-    const content = await inboundContent(this.ctx, this.config, client, message, await this.includeImages(agent));
     await withTimeout(agent.whenIdle(), this.config.responseTimeoutMs, "DeepSeek Harness conversation availability");
     const start = agent.session.seq;
     this.activeTurns.set(id, chatTarget(message));
@@ -575,21 +634,44 @@ var ConversationManager = class {
       { prepend: true }
     );
     try {
-      agent.followup(createUserMessage({ content, source: { kind: "user" } }));
-      await withTimeout(agent.whenIdle(), this.config.responseTimeoutMs, "DeepSeek Harness response");
-      return await this.collectReply(agent, agent.session.snapshotEvents(start));
+      return await action(agent, start);
     } finally {
       stopApprovalAnswerer();
+      this.approvals.cancelConversation(id);
       this.activeTurns.delete(id);
     }
+  }
+  cancelAgentOnTimeout(agent) {
+    try {
+      agent.cancel?.({ kind: "hook", reason: "wecom-response-timeout" });
+    } catch {
+    }
+  }
+  async processNow(id, message, client, sendApprovalPrompt) {
+    return this.runScopedTurn(id, message, sendApprovalPrompt, async (agent, start) => {
+      const content = await inboundContent(this.ctx, this.config, client, message, await this.includeImages(agent));
+      agent.followup(createUserMessage({ content, source: { kind: "user" } }));
+      try {
+        await withTimeout(agent.whenIdle(), this.config.responseTimeoutMs, "DeepSeek Harness response");
+      } catch (error) {
+        this.cancelAgentOnTimeout(agent);
+        throw error;
+      }
+      return await this.collectReply(agent.session.snapshotEvents(start));
+    });
   }
   async includeImages(agent) {
     if (this.config.imageInputMode === "always") return true;
     if (this.config.imageInputMode === "never") return false;
-    const { provider, model } = agent.options;
+    const selection = agent.model?.current() ?? agent.options;
+    const { provider, model } = selection;
     if (provider === void 0 || model === void 0) return false;
-    const info = await this.ctx.llm.resolveModelInfo(provider, model);
-    return info.inputModalities?.includes("image") ?? false;
+    try {
+      const info = await this.ctx.llm.resolveModelInfo(provider, model);
+      return info.inputModalities?.includes("image") ?? false;
+    } catch {
+      return false;
+    }
   }
   async getOrCreate(id) {
     const sessionId = SessionId(id);
@@ -613,36 +695,47 @@ var ConversationManager = class {
     if (live !== void 0) return this.borrowAgent(live, id);
     const current = this.ctx.agentDefaultModel.currentSelection();
     const agentOptions = { provider: current.provider, model: current.model };
-    if (this.persistedIds.has(id)) {
-      const agentPreset2 = this.resolveAgentPreset();
-      try {
-        return this.ownAgent(await this.ctx.agents.resume({
-          resumeSessionId: sessionId,
-          agentOptions,
-          setup: (agentCtx) => this.setupAgent(agentCtx, agentPreset2, id)
-        }));
-      } catch (error) {
-        const raced = this.ctx.agents.get(sessionId);
-        if (raced !== void 0) return this.borrowAgent(raced, id);
-        throw error;
-      }
-    }
     const agentPreset = this.resolveAgentPreset();
-    let handle;
+    if (this.persistedIds.has(id)) {
+      const resumed = await this.tryResume(sessionId, id, agentPreset, agentOptions);
+      if (resumed !== void 0) return resumed;
+    }
     try {
-      handle = await this.ctx.agents.create({
+      const handle = await this.ctx.agents.create({
         sessionId,
         meta: { cwd: this.config.cwd, agentPreset },
         agentOptions,
         setup: (agentCtx) => this.setupAgent(agentCtx, agentPreset, id)
       });
+      this.persistedIds.add(id);
+      return this.ownAgent(handle);
     } catch (error) {
       const raced = this.ctx.agents.get(sessionId);
       if (raced !== void 0) return this.borrowAgent(raced, id);
+      if (isNamedError(error, SessionAlreadyExistsError, "SessionAlreadyExistsError")) {
+        this.persistedIds.add(id);
+        const resumed = await this.tryResume(sessionId, id, agentPreset, agentOptions);
+        if (resumed !== void 0) return resumed;
+      }
       throw error;
     }
-    this.persistedIds.add(id);
-    return this.ownAgent(handle);
+  }
+  async tryResume(sessionId, id, agentPreset, agentOptions) {
+    try {
+      return this.ownAgent(await this.ctx.agents.resume({
+        resumeSessionId: sessionId,
+        agentOptions,
+        setup: (agentCtx) => this.setupAgent(agentCtx, agentPreset, id)
+      }));
+    } catch (error) {
+      const raced = this.ctx.agents.get(sessionId);
+      if (raced !== void 0) return this.borrowAgent(raced, id);
+      if (isNamedError(error, SessionPersistenceNotFoundError, "SessionPersistenceNotFoundError")) {
+        this.persistedIds.delete(id);
+        return void 0;
+      }
+      throw error;
+    }
   }
   ownAgent(handle) {
     return { agent: handle.agent, release: () => handle.dispose() };
@@ -721,7 +814,7 @@ var ConversationManager = class {
       })
     }));
   }
-  async collectReply(agent, events) {
+  async collectReply(events) {
     const texts = [];
     const images = [];
     for (const event of events) {
@@ -738,9 +831,19 @@ var ConversationManager = class {
         }
       }
     }
-    const finalTurn = [...events].reverse().find((event) => event.type === "turn/end");
-    if (texts.length === 0 && finalTurn?.type === "turn/end" && finalTurn.data.reason.kind === "error") {
+    let finalTurn;
+    for (let index = events.length - 1; index >= 0; index -= 1) {
+      const event = events[index];
+      if (event?.type === "turn/end") {
+        finalTurn = event;
+        break;
+      }
+    }
+    if (texts.length === 0 && finalTurn?.data.reason.kind === "error") {
       return { text: `\u5904\u7406\u5931\u8D25\uFF08${finalTurn.data.reason.error.code}\uFF09\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002`, images };
+    }
+    if (texts.length === 0 && images.length === 0 && finalTurn?.data.reason.kind === "aborted") {
+      return { text: "\u5DF2\u53D6\u6D88\u5F53\u524D\u751F\u6210\u3002", images };
     }
     if (texts.length === 0 && images.length === 0) {
       return { text: "\u5904\u7406\u5B8C\u6210\uFF0C\u4F46\u6CA1\u6709\u751F\u6210\u53EF\u53D1\u9001\u7684\u5185\u5BB9\u3002", images };
@@ -748,6 +851,9 @@ var ConversationManager = class {
     return { text: texts.join("\n\n"), images };
   }
 };
+function isNamedError(error, ErrorClass, expectedName) {
+  return error instanceof ErrorClass || error instanceof Error && error.name === expectedName;
+}
 
 // src/bridge.ts
 var OUTBOUND_TEST_PNG = Buffer.from(
@@ -760,8 +866,8 @@ var WeComHarnessBridge = class {
     this.ctx = ctx;
     this.config = config;
     this.clientFactory = clientFactory;
-    if (!isAbsolute3(config.cwd)) throw new Error(`wecom-channel: cwd must be absolute, got ${JSON.stringify(config.cwd)}`);
-    if (!isAbsolute3(config.inboundFileDirectory)) {
+    if (!isAbsolute4(config.cwd)) throw new Error(`wecom-channel: cwd must be absolute, got ${JSON.stringify(config.cwd)}`);
+    if (!isAbsolute4(config.inboundFileDirectory)) {
       throw new Error(
         `wecom-channel: inboundFileDirectory must be absolute, got ${JSON.stringify(config.inboundFileDirectory)}`
       );
@@ -773,6 +879,8 @@ var WeComHarnessBridge = class {
     this.conversations = new ConversationManager(ctx, config, (target, file) => this.sendLocalFile(target, file));
     this.seen = new SeenMessageIds(config.maxSeenMessageIds);
     this.allowedHarnessCommands = new Set(config.allowedHarnessCommands);
+    this.singleAllowFrom = new Set(config.singleAllowFrom);
+    this.groupAllowFrom = new Set(config.groupAllowFrom);
   }
   ctx;
   config;
@@ -781,10 +889,14 @@ var WeComHarnessBridge = class {
   conversations;
   seen;
   allowedHarnessCommands;
+  singleAllowFrom;
+  groupAllowFrom;
   client;
+  cancelStartup;
   stopping = false;
   /** Stay dormant without credentials, or authenticate and wait for WeCom readiness. */
   async start() {
+    if (this.stopping) return;
     if (!this.config.botId.trim()) {
       this.log.info("WeCom channel is inactive: configure botId or WECOM_BOT_ID to enable it");
       return;
@@ -794,6 +906,7 @@ var WeComHarnessBridge = class {
       return;
     }
     const resolved = await this.ctx.credentials.resolve(credentialRef(this.config.secretRef));
+    if (this.stopping) return;
     const secret = resolved?.value.trim();
     if (!secret) {
       this.log.warn(
@@ -803,6 +916,7 @@ var WeComHarnessBridge = class {
       return;
     }
     await this.conversations.initialize();
+    if (this.stopping) return;
     const client = this.createClient(secret);
     this.client = client;
     const ready = Promise.withResolvers();
@@ -817,6 +931,7 @@ var WeComHarnessBridge = class {
       readySettled = true;
       ready.reject(error);
     };
+    this.cancelStartup = () => rejectReady(new Error("wecom-channel: startup cancelled because bridge is stopping"));
     client.on("connected", () => this.log.info("WeCom WebSocket connected; authenticating"));
     client.on("authenticated", resolveReady);
     client.on("disconnected", (reason) => {
@@ -847,12 +962,16 @@ var WeComHarnessBridge = class {
     } catch (error) {
       await this.stop();
       throw error;
+    } finally {
+      this.cancelStartup = void 0;
     }
   }
   /** Stop ingress and drain owned conversations. */
   async stop() {
     if (this.stopping) return;
     this.stopping = true;
+    this.cancelStartup?.();
+    this.cancelStartup = void 0;
     this.client?.disconnect();
     await this.conversations.dispose();
   }
@@ -873,7 +992,7 @@ var WeComHarnessBridge = class {
       maxReconnectAttempts: this.config.maxReconnectAttempts,
       maxAuthFailureAttempts: this.config.maxAuthFailureAttempts,
       requestTimeout: this.config.sendTimeoutMs,
-      plug_version: "deepseek-harness-wecom/0.1.5"
+      plug_version: "dsh-wecom-channel/0.2.0"
     });
   }
   async handleWelcome(frame) {
@@ -893,7 +1012,7 @@ var WeComHarnessBridge = class {
   }
   async handleMessage(frame) {
     const message = frame.body;
-    if (message === void 0 || this.seen.hasOrAdd(message.msgid) || !this.allowed(message)) return;
+    if (message === void 0 || !this.allowed(message) || this.seen.hasOrAdd(message.msgid)) return;
     try {
       const command = slashCommand(message);
       const approvalCommand = parseApprovalCommand(command?.line ?? "");
@@ -910,82 +1029,14 @@ var WeComHarnessBridge = class {
         await this.sendReply(frame, { text, images: [] });
         return;
       }
-      if (command?.name === "bot-ping") {
-        await this.sendReply(frame, { text: "pong \u2014 DeepSeek Harness \u4F01\u5FAE\u673A\u5668\u4EBA\u5DF2\u8FDE\u63A5\u3002", images: [] });
-        return;
-      }
-      if (command?.name === "help" || command?.name === "bot-help") {
-        await this.sendReply(frame, { text: this.helpText(), images: [] });
-        return;
-      }
-      if (command?.name === "new" || command?.name === "reset") {
-        await this.conversations.reset(message);
-        await this.sendReply(frame, {
-          text: "\u5DF2\u5F00\u542F\u65B0\u5BF9\u8BDD\u3002\u4E0B\u4E00\u6761\u6D88\u606F\u4F1A\u4F7F\u7528\u5168\u65B0\u7684 Harness \u4E0A\u4E0B\u6587\uFF0C\u65E7\u4F1A\u8BDD\u5386\u53F2\u4ECD\u4FDD\u7559\u5728\u7F51\u9875\u7AEF\u3002",
-          images: []
-        });
-        return;
-      }
-      if (command?.name === "bot-image-test") {
-        await this.sendReply(frame, {
-          text: "\u84DD\u8272\u6D4B\u8BD5\u56FE\u7247\u53D1\u9001\u6210\u529F\u3002",
-          images: [{ data: OUTBOUND_TEST_PNG, mediaType: "image/png", name: "wecom-image-test.png" }]
-        });
-        return;
-      }
-      if (command?.name === "bot-file-test") {
-        await this.sendMedia(
-          chatTarget(message),
-          OUTBOUND_TEST_FILE,
-          "file",
-          "wecom-file-test.txt",
-          "WeCom file"
-        );
-        await this.sendReply(frame, { text: "\u6587\u672C\u9644\u4EF6\u53D1\u9001\u6210\u529F\u3002", images: [] });
-        return;
-      }
-      if (command?.name === "bot-cancel") {
-        const cancelled = this.conversations.cancel(message);
-        await this.sendReply(frame, {
-          text: cancelled ? "\u5DF2\u8BF7\u6C42\u53D6\u6D88\u5F53\u524D\u751F\u6210\u3002" : "\u5F53\u524D\u6CA1\u6709\u6B63\u5728\u751F\u6210\u7684\u56DE\u590D\u3002",
-          images: []
-        });
-        return;
-      }
-      if (command?.name === "bot-status") {
-        await this.sendReply(frame, {
-          text: "\u4F01\u5FAE\u957F\u8FDE\u63A5\u6B63\u5E38\uFF0CDeepSeek Harness \u4F1A\u8BDD\u6309\u5355\u804A/\u7FA4\u804A\u72EC\u7ACB\u6301\u4E45\u5316\u3002",
-          images: []
-        });
-        return;
-      }
-      if (command?.name === "export") {
-        await this.sendReply(frame, {
-          text: "/export \u4F9D\u8D56\u7F51\u9875\u4E0B\u8F7D\u754C\u9762\uFF0C\u4F01\u5FAE\u6682\u4E0D\u652F\u6301\u3002\u4F1A\u8BDD\u5185\u5BB9\u6CA1\u6709\u53D1\u9001\u7ED9\u6A21\u578B\u3002",
-          images: []
-        });
-        return;
-      }
-      if (command !== void 0 && this.allowedHarnessCommands.has(command.name)) {
-        const outcome = await this.conversations.executeCommand(
-          message,
-          command.line,
-          (text) => this.sendReply(frame, { text, images: [] })
-        );
-        await this.sendReply(frame, this.commandReply(command.name, outcome));
-        return;
-      }
       if (command !== void 0) {
-        await this.sendReply(frame, {
-          text: `\u672A\u77E5\u6216\u672A\u5F00\u653E\u7684\u547D\u4EE4 /${command.name}\u3002\u8BE5\u5185\u5BB9\u6CA1\u6709\u53D1\u9001\u7ED9\u6A21\u578B\uFF1B\u53D1\u9001 /help \u67E5\u770B\u53EF\u7528\u547D\u4EE4\u3002`,
-          images: []
-        });
+        await this.handleSlashCommand(frame, message, command);
         return;
       }
       const reply = await this.conversations.process(
         message,
         this.requireClient(),
-        (text) => this.sendReply(frame, { text, images: [] })
+        (text) => this.sendApprovalPrompt(frame, text)
       );
       await this.sendReply(frame, reply);
     } catch (error) {
@@ -996,6 +1047,84 @@ var WeComHarnessBridge = class {
       } catch (sendError) {
         this.log.error("WeCom error reply failed: %s", String(sendError));
       }
+    }
+  }
+  async handleSlashCommand(frame, message, command) {
+    switch (command.name) {
+      case "bot-ping":
+        await this.sendReply(frame, { text: "pong \u2014 DeepSeek Harness \u4F01\u5FAE\u673A\u5668\u4EBA\u5DF2\u8FDE\u63A5\u3002", images: [] });
+        return;
+      case "help":
+      case "bot-help":
+        await this.sendReply(frame, { text: this.helpText(), images: [] });
+        return;
+      case "new":
+      case "reset":
+        await this.conversations.reset(message);
+        await this.sendReply(frame, {
+          text: "\u5DF2\u5F00\u542F\u65B0\u5BF9\u8BDD\u3002\u4E0B\u4E00\u6761\u6D88\u606F\u4F1A\u4F7F\u7528\u5168\u65B0\u7684 Harness \u4E0A\u4E0B\u6587\uFF0C\u65E7\u4F1A\u8BDD\u5386\u53F2\u4ECD\u4FDD\u7559\u5728\u7F51\u9875\u7AEF\u3002",
+          images: []
+        });
+        return;
+      case "bot-image-test":
+        await this.sendReply(frame, {
+          text: "\u84DD\u8272\u6D4B\u8BD5\u56FE\u7247\u53D1\u9001\u6210\u529F\u3002",
+          images: [{ data: OUTBOUND_TEST_PNG, mediaType: "image/png", name: "wecom-image-test.png" }]
+        });
+        return;
+      case "bot-file-test":
+        await this.sendMedia(
+          chatTarget(message),
+          OUTBOUND_TEST_FILE,
+          "file",
+          "wecom-file-test.txt",
+          "WeCom file"
+        );
+        await this.sendReply(frame, { text: "\u6587\u672C\u9644\u4EF6\u53D1\u9001\u6210\u529F\u3002", images: [] });
+        return;
+      case "bot-cancel": {
+        const cancelled = this.conversations.cancel(message);
+        await this.sendReply(frame, {
+          text: cancelled ? "\u5DF2\u8BF7\u6C42\u53D6\u6D88\u5F53\u524D\u751F\u6210\u3002" : "\u5F53\u524D\u6CA1\u6709\u6B63\u5728\u751F\u6210\u7684\u56DE\u590D\u3002",
+          images: []
+        });
+        return;
+      }
+      case "bot-status":
+        await this.sendReply(frame, {
+          text: "\u4F01\u5FAE\u957F\u8FDE\u63A5\u6B63\u5E38\uFF0CDeepSeek Harness \u4F1A\u8BDD\u6309\u5355\u804A/\u7FA4\u804A\u72EC\u7ACB\u6301\u4E45\u5316\u3002",
+          images: []
+        });
+        return;
+      case "export":
+        await this.sendReply(frame, {
+          text: "/export \u4F9D\u8D56\u7F51\u9875\u4E0B\u8F7D\u754C\u9762\uFF0C\u4F01\u5FAE\u6682\u4E0D\u652F\u6301\u3002\u4F1A\u8BDD\u5185\u5BB9\u6CA1\u6709\u53D1\u9001\u7ED9\u6A21\u578B\u3002",
+          images: []
+        });
+        return;
+      default:
+        break;
+    }
+    if (this.allowedHarnessCommands.has(command.name)) {
+      const outcome = await this.conversations.executeCommand(
+        message,
+        command.line,
+        (text) => this.sendApprovalPrompt(frame, text)
+      );
+      await this.sendReply(frame, this.commandReply(command.name, outcome));
+      return;
+    }
+    await this.sendReply(frame, {
+      text: `\u672A\u77E5\u6216\u672A\u5F00\u653E\u7684\u547D\u4EE4 /${command.name}\u3002\u8BE5\u5185\u5BB9\u6CA1\u6709\u53D1\u9001\u7ED9\u6A21\u578B\uFF1B\u53D1\u9001 /help \u67E5\u770B\u53EF\u7528\u547D\u4EE4\u3002`,
+      images: []
+    });
+  }
+  async sendApprovalPrompt(frame, text) {
+    try {
+      await this.sendReply(frame, { text, images: [] });
+    } catch (error) {
+      this.log.warn("WeCom approval prompt send failed: %s", String(error));
+      throw error;
     }
   }
   helpText() {
@@ -1035,9 +1164,9 @@ ${outcome.response.text}` : direct;
   allowed(message) {
     const group = message.chattype === "group";
     const policy = group ? this.config.groupPolicy : this.config.singlePolicy;
-    const allow = group ? this.config.groupAllowFrom : this.config.singleAllowFrom;
+    const allow = group ? this.groupAllowFrom : this.singleAllowFrom;
     if (policy === "disabled") return false;
-    return policy === "open" || allow.includes(message.from.userid);
+    return policy === "open" || allow.has(message.from.userid);
   }
   async sendReply(frame, reply) {
     const message = frame.body;
@@ -1047,13 +1176,16 @@ ${outcome.response.text}` : direct;
     ).slice(0, 10);
     const inlineSet = new Set(inline);
     const active = reply.images.filter((image) => !inlineSet.has(image));
-    const msgItems = inline.map((image) => ({
-      msgtype: "image",
-      image: {
-        base64: Buffer.from(image.data).toString("base64"),
-        md5: createHash3("md5").update(image.data).digest("hex")
-      }
-    }));
+    const msgItems = inline.map((image) => {
+      const buf = toBuffer(image.data);
+      return {
+        msgtype: "image",
+        image: {
+          base64: buf.toString("base64"),
+          md5: createHash3("md5").update(buf).digest("hex")
+        }
+      };
+    });
     const fallback = reply.images.length > 0 ? "\u56FE\u7247\u56DE\u590D" : "\u5904\u7406\u5B8C\u6210\u3002";
     const text = truncateUtf8(reply.text || fallback, this.config.maxReplyBytes);
     const streamId = generateReqId("dsh");
@@ -1064,16 +1196,11 @@ ${outcome.response.text}` : direct;
     ));
     for (const image of active) {
       const filename = image.name?.trim() || imageFilename(image.mediaType);
-      await this.sendMedia(chatTarget(message), Buffer.from(image.data), "image", filename, "WeCom image");
+      await this.sendMedia(chatTarget(message), toBuffer(image.data), "image", filename, "WeCom image");
     }
   }
   async sendLocalFile(target, file) {
-    const data = await readFile2(file.path);
-    if (data.byteLength > this.config.maxOutboundFileBytes) {
-      throw new Error(
-        `wecom_send_file: file is ${data.byteLength} bytes; configured limit is ${this.config.maxOutboundFileBytes} bytes`
-      );
-    }
+    const data = await readOutboundFile(file, this.config.maxOutboundFileBytes);
     await this.sendMedia(target, data, "file", file.name, "WeCom file");
   }
   async sendMedia(target, data, mediaType, filename, operation) {
@@ -1095,7 +1222,8 @@ ${outcome.response.text}` : direct;
         return await operation();
       } catch (error) {
         lastError = error;
-        if (attempt < this.config.sendRetries) await new Promise((resolve2) => setTimeout(resolve2, 250 * (attempt + 1)));
+        if (this.stopping || attempt >= this.config.sendRetries) break;
+        await new Promise((resolve2) => setTimeout(resolve2, 250 * (attempt + 1)));
       }
     }
     throw lastError;
@@ -1116,6 +1244,9 @@ function slashCommand(message) {
     line = (mixed?.msg_item ?? []).filter((item) => item.msgtype === "text").map((item) => item.text?.content ?? "").join("").trim();
   } else {
     return void 0;
+  }
+  if (message.chattype === "group") {
+    line = line.replace(/^@[^\s\u2005]+[\s\u2005]+/u, "");
   }
   const match = /^\/([a-z][a-z0-9_-]*)(?=$|[\t\n\r ])/iu.exec(line);
   if (match === null) return void 0;

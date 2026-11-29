@@ -1,4 +1,9 @@
 import { describe, expect, it, vi } from 'vitest'
+import {
+  SessionAlreadyExistsError,
+  SessionPersistenceNotFoundError,
+} from '@deepseek-ai/dsh-session-persistence'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { ConversationManager } from '../src/conversations.js'
 import { sessionIdFor } from '../src/util.js'
@@ -322,6 +327,126 @@ describe('ConversationManager', () => {
 
     expect(create.mock.calls.map(([options]) => String(options.sessionId))).toEqual([baseId, `${baseId}-n1`])
     expect(disposed).toEqual([baseId])
+    await manager.dispose()
+  })
+
+  it('self-heals stale persistedIds on missing resume and already-exists create', async () => {
+    const config = testConfig()
+    const missingMsg = textMessage('u-missing', 'm-missing')
+    const missingId = sessionIdFor(config.accountId, missingMsg)
+    const existsMsg = textMessage('u-exists', 'm-exists')
+    const existsId = sessionIdFor(config.accountId, existsMsg)
+
+    const makeAgent = (text: string) => {
+      const events: unknown[] = []
+      return {
+        status: 'idle',
+        options: { provider: 'deepseek', model: 'deepseek-chat' },
+        session: { get seq() { return events.length }, snapshotEvents: (from = 0) => events.slice(from) },
+        ctx: { on: vi.fn(() => vi.fn()) },
+        followup: vi.fn(() => {
+          events.push({ type: 'assistant/message', data: { message: { content: [{ type: 'text', text }] } } })
+          events.push({ type: 'turn/end', data: { reason: { kind: 'stop' } } })
+        }),
+        whenIdle: vi.fn(async () => undefined),
+      }
+    }
+
+    const create = vi.fn(async (options: { sessionId: string }) => {
+      if (String(options.sessionId) === existsId) {
+        throw new SessionAlreadyExistsError(SessionId(existsId))
+      }
+      return { agent: makeAgent('created-after-missing'), dispose: vi.fn(async () => undefined) }
+    })
+    const resume = vi.fn(async (options: { resumeSessionId: string }) => {
+      if (String(options.resumeSessionId) === missingId) {
+        throw new SessionPersistenceNotFoundError(SessionId(missingId))
+      }
+      return { agent: makeAgent('resumed-after-exists'), dispose: vi.fn(async () => undefined) }
+    })
+
+    const ctx = {
+      sessionPersistence: { list: vi.fn(async () => [{ header: { id: missingId } }]) },
+      agentDefaultModel: { currentSelection: vi.fn(() => ({ provider: 'deepseek', model: 'deepseek-chat' })) },
+      agentPresets: { defaultId: 'standard', mount: vi.fn(async () => ({ id: 'standard' })) },
+      llm: { resolveModelInfo: vi.fn(async () => ({ inputModalities: ['text'] })) },
+      agents: { create, resume, get: vi.fn() },
+      attachments: {
+        imageLimits: { maxImagesPerMessage: 4, maxMessageImageBytes: 10_000, maxImageBytes: 10_000 },
+      },
+    } as never
+    const manager = new ConversationManager(ctx, config, vi.fn(async () => undefined))
+    await manager.initialize()
+
+    await expect(manager.process(missingMsg, downloadPort)).resolves.toEqual({
+      text: 'created-after-missing',
+      images: [],
+    })
+    await expect(manager.process(existsMsg, downloadPort)).resolves.toEqual({
+      text: 'resumed-after-exists',
+      images: [],
+    })
+    await manager.dispose()
+  })
+
+  it('uses agent.model.current(), handles aborted turns, and cancels running agent on timeout or dispose', async () => {
+    const config = testConfig({ responseTimeoutMs: 25, approvalTimeoutMs: 10 })
+    const events: unknown[] = []
+    const cancel = vi.fn()
+    let mode: 'aborted' | 'hang' = 'aborted'
+    const agent = {
+      status: 'running',
+      options: { provider: 'deepseek', model: 'deepseek-chat' },
+      model: { current: vi.fn(() => ({ provider: 'custom', model: 'vision-model' })) },
+      session: { get seq() { return events.length }, snapshotEvents: (from = 0) => events.slice(from) },
+      ctx: { on: vi.fn(() => vi.fn()) },
+      cancel,
+      followup: vi.fn(() => {
+        if (mode === 'aborted') {
+          events.push({ type: 'turn/end', data: { reason: { kind: 'aborted', reason: { kind: 'user' } } } })
+        }
+      }),
+      whenIdle: vi.fn(async () => {
+        if (mode === 'hang') await new Promise(() => undefined)
+      }),
+    }
+    let idlePhase = 0
+    agent.whenIdle.mockImplementation(async () => {
+      idlePhase += 1
+      if (mode === 'hang' && idlePhase % 2 === 0) await new Promise(() => undefined)
+    })
+
+    const resolveModelInfo = vi.fn(async () => { throw new Error('uncatalogued model') })
+    let liveAgent: unknown
+    const ctx = {
+      sessionPersistence: { list: vi.fn(async () => []) },
+      agentDefaultModel: { currentSelection: vi.fn(() => ({ provider: 'deepseek', model: 'deepseek-chat' })) },
+      agentPresets: { defaultId: 'standard', mount: vi.fn(async () => ({ id: 'standard' })) },
+      llm: { resolveModelInfo },
+      agents: {
+        create: vi.fn(async () => {
+          liveAgent = agent
+          return { agent, dispose: vi.fn(async () => undefined) }
+        }),
+        get: vi.fn(() => liveAgent),
+      },
+      attachments: {
+        imageLimits: { maxImagesPerMessage: 4, maxMessageImageBytes: 10_000, maxImageBytes: 10_000 },
+      },
+    } as never
+    const manager = new ConversationManager(ctx, config, vi.fn(async () => undefined))
+    await manager.initialize()
+
+    await expect(manager.process(textMessage('u-abort', 'm-abort'), downloadPort)).resolves.toEqual({
+      text: '已取消当前生成。',
+      images: [],
+    })
+    expect(resolveModelInfo).toHaveBeenCalledWith('custom', 'vision-model')
+
+    mode = 'hang'
+    await expect(manager.process(textMessage('u-abort', 'm-timeout'), downloadPort))
+      .rejects.toThrow('DeepSeek Harness response timed out')
+    expect(cancel).toHaveBeenCalledWith({ kind: 'hook', reason: 'wecom-response-timeout' })
     await manager.dispose()
   })
 })

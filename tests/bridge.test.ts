@@ -273,15 +273,87 @@ describe('WeComHarnessBridge', () => {
     await bridge.stop()
   })
 
-  it('silently drops a sender excluded by the configured policy', async () => {
+  it('silently drops a sender excluded by the configured policy without polluting SeenMessageIds', async () => {
     const client = new FakeClient()
     const bridge = new WeComHarnessBridge(commandContext('resolved-secret'), testConfig({
+      maxSeenMessageIds: 1,
       singlePolicy: 'allowlist',
-      singleAllowFrom: ['someone-else'],
+      singleAllowFrom: ['u1'],
     }), () => client as never)
     await bridge.start()
-    await client.message(textMessage('/bot-ping', 'm-denied'))
-    expect(client.replies).toEqual([])
+
+    await client.message(textMessage('/bot-ping', 'm-allowed-1'))
+    await client.message({
+      msgid: 'm-denied',
+      aibotid: 'test-bot',
+      chattype: 'single',
+      from: { userid: 'someone-else' },
+      msgtype: 'text',
+      text: { content: '/bot-ping' },
+    } as never)
+    await client.message(textMessage('/bot-ping', 'm-allowed-1'))
+
+    expect(client.replies).toHaveLength(1)
     await bridge.stop()
+  })
+
+  it('strips a leading group @mention before parsing slash commands', async () => {
+    const client = new FakeClient()
+    const bridge = new WeComHarnessBridge(agentContext(), testConfig(), () => client as never)
+    await bridge.start()
+
+    await client.message({
+      msgid: 'm-group-cmd',
+      aibotid: 'test-bot',
+      chattype: 'group',
+      chatid: 'g1',
+      from: { userid: 'u1' },
+      msgtype: 'text',
+      text: { content: '@HarnessBot\u2005/bot-ping' },
+    } as never)
+    await client.message({
+      msgid: 'm-group-text',
+      aibotid: 'test-bot',
+      chattype: 'group',
+      chatid: 'g1',
+      from: { userid: 'u1' },
+      msgtype: 'text',
+      text: { content: '@HarnessBot check /etc/hosts' },
+    } as never)
+
+    expect(client.replies[0]?.content).toContain('pong')
+    expect(client.replies[1]?.content).toBe('# Model reply\n\n- first\n- second')
+    await client.message({
+      msgid: 'm-group-approve',
+      aibotid: 'test-bot',
+      chattype: 'group',
+      chatid: 'g1',
+      from: { userid: 'u1' },
+      msgtype: 'text',
+      text: { content: '@HarnessBot /approve 123456' },
+    } as never)
+    expect(client.replies[2]?.content).toContain('没有找到待处理的审批 123456')
+    await bridge.stop()
+  })
+
+  it('unblocks an in-flight start() immediately when stop() is called', async () => {
+    const client = new FakeClient()
+    const connecting = Promise.withResolvers<void>()
+    client.connect = () => {
+      client.isConnected = true
+      connecting.resolve()
+      return client
+    }
+    const bridge = new WeComHarnessBridge(
+      commandContext('resolved-secret'),
+      testConfig({ startupTimeoutMs: 5_000 }),
+      () => client as never,
+    )
+
+    const startup = bridge.start()
+    await connecting.promise
+    await bridge.stop()
+
+    await expect(startup).rejects.toThrow('startup cancelled')
   })
 })

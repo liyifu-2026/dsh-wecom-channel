@@ -50,14 +50,14 @@ An independent out-of-tree [DeepSeek Harness](https://github.com/deepseek-ai/dee
 
 ```sh
 pnpm dsh plugin --profile web add /absolute/path/to/dsh-wecom-channel
-# or from your own repository once published:
-pnpm dsh plugin --profile web add github:<you>/dsh-wecom-channel
+# or from GitHub:
+pnpm dsh plugin --profile web add github:liyifu-2026/dsh-wecom-channel
 ```
 
 For a local checkout:
 
 ```sh
-pnpm dsh plugin --profile web add /absolute/path/to/DeepSeek-harness-wecom
+pnpm dsh plugin --profile web add /absolute/path/to/dsh-wecom-channel
 ```
 
 ## Configure
@@ -80,7 +80,7 @@ Override the plugin row in `~/.dsh/profiles/web/cordis.patch.yml` to change poli
 
 ```yaml
 - id: wecom-channel
-  name: deepseek-harness-wecom
+  name: dsh-wecom-channel
   config:
     botId: !!js process.env.WECOM_BOT_ID
     secretRef: WECOM_BOT_SECRET

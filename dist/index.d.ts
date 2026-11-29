@@ -90,7 +90,10 @@ declare class WeComHarnessBridge {
     private readonly conversations;
     private readonly seen;
     private readonly allowedHarnessCommands;
+    private readonly singleAllowFrom;
+    private readonly groupAllowFrom;
     private client;
+    private cancelStartup;
     private stopping;
     constructor(ctx: Context, config: Config, clientFactory?: WeComClientFactory);
     /** Stay dormant without credentials, or authenticate and wait for WeCom readiness. */
@@ -100,6 +103,8 @@ declare class WeComHarnessBridge {
     private createClient;
     private handleWelcome;
     private handleMessage;
+    private handleSlashCommand;
+    private sendApprovalPrompt;
     private helpText;
     private commandReply;
     private allowed;

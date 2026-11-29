@@ -1,5 +1,4 @@
 import { createHash } from 'node:crypto'
-import { readFile } from 'node:fs/promises'
 import { isAbsolute } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
@@ -20,7 +19,6 @@ import {
   type WsFrameHeaders,
 } from '@wecom/aibot-node-sdk'
 import { parseApprovalCommand } from './approvals.js'
-import { logChannelError } from './util.js'
 import type { Config } from './config.js'
 import {
   ConversationManager,
@@ -28,8 +26,8 @@ import {
   type ConversationReply,
 } from './conversations.js'
 import type { WeComDownloadPort } from './inbound.js'
-import type { OutboundFile } from './outbound-file.js'
-import { chatTarget, SeenMessageIds, truncateUtf8, withTimeout } from './util.js'
+import { readOutboundFile, type OutboundFile } from './outbound-file.js'
+import { chatTarget, logChannelError, SeenMessageIds, toBuffer, truncateUtf8, withTimeout } from './util.js'
 
 const OUTBOUND_TEST_PNG = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAMgAAABkCAYAAADDhn8LAAAACXBIWXMAAAPoAAAD6AG1e1JrAAACn0lEQVR4nO3XsZFCQRDEUDIhxA28g1gS4JwrCmQ8QwmoR/vh8Ty74MAN7K2DBzHicAP704FABCKQIxBH4CG4/3HgC+JwPB5HII7AQ3B9QRyBh+B81oGfWKIS1RGII/AQXF8QR+AhOH5iOQIPwf2WA/9BHJsH5wjEEXgIri+II/AQHD+xHIGH4PoP4gg8BOf3DvxJD4yAZR0IJDAClnUgkMAIWNaBQAIjYFkHAgmMgGUdCCQwApZ1IJDACFjWgUACI2BZBwIJjIBlHQgkMAKWdSCQwAhY1oFAAiNgWQcCCYyAZR0IJDAClnUgkMAIWNaBQAIjYFkHAgmMgGUdCCQwApZ1IJDACFjWgUACI2BZBwIJjIBlHQgkMAKWdSCQwAhY1oFAAiNgWQcCCYyAZR0IJDAClnUgkMAIWNaBQAIjYFkHAgmMgGUdCCQwApZ1IJDACFjWgUACI2BZBwIJjIBlHQgkMAKWdSCQwAhY1oFAAiNgWQcCCYyAZR0IJDAClnUgkMAIWNaBQAIjYFkHAgmMgGUdCCQwApZ1IJDACFjWgUACI2BZBwIJjIBlHQgkMAKWdSCQwAhY1oFAAiNgWQcCCYyAZR0IJDAClnUgkMAIWNaBQAIjYFkHAgmMgGUdCCQwAroOBBIYAcs6EEhgBCzrQCCBEbCsA4EERsCyDgQSGAHLOhBIYAQs60AggRGwrAOBBEbAsg4EEhgByzoQSGAELOtAIIERsKwDgQRGwLIOBBIYAcs6EEhgBCzrQCCBEbCsA4EERsCyDgQSGAHLOhBIYAQs6+AFcF3qQZOWm4IAAAAASUVORK5CYII=',
@@ -83,7 +81,10 @@ export class WeComHarnessBridge {
   private readonly conversations: ConversationManager
   private readonly seen: SeenMessageIds
   private readonly allowedHarnessCommands: ReadonlySet<string>
+  private readonly singleAllowFrom: ReadonlySet<string>
+  private readonly groupAllowFrom: ReadonlySet<string>
   private client: WeComClientPort | undefined
+  private cancelStartup: (() => void) | undefined
   private stopping = false
 
   constructor(
@@ -104,10 +105,13 @@ export class WeComHarnessBridge {
     this.conversations = new ConversationManager(ctx, config, (target, file) => this.sendLocalFile(target, file))
     this.seen = new SeenMessageIds(config.maxSeenMessageIds)
     this.allowedHarnessCommands = new Set(config.allowedHarnessCommands)
+    this.singleAllowFrom = new Set(config.singleAllowFrom)
+    this.groupAllowFrom = new Set(config.groupAllowFrom)
   }
 
   /** Stay dormant without credentials, or authenticate and wait for WeCom readiness. */
   async start(): Promise<void> {
+    if (this.stopping) return
     if (!this.config.botId.trim()) {
       this.log.info('WeCom channel is inactive: configure botId or WECOM_BOT_ID to enable it')
       return
@@ -117,6 +121,7 @@ export class WeComHarnessBridge {
       return
     }
     const resolved = await this.ctx.credentials.resolve(credentialRef(this.config.secretRef))
+    if (this.stopping) return
     const secret = resolved?.value.trim()
     if (!secret) {
       this.log.warn(
@@ -126,6 +131,7 @@ export class WeComHarnessBridge {
       return
     }
     await this.conversations.initialize()
+    if (this.stopping) return
     const client = this.createClient(secret)
     this.client = client
     const ready = Promise.withResolvers<void>()
@@ -140,6 +146,7 @@ export class WeComHarnessBridge {
       readySettled = true
       ready.reject(error)
     }
+    this.cancelStartup = () => rejectReady(new Error('wecom-channel: startup cancelled because bridge is stopping'))
 
     client.on('connected', () => this.log.info('WeCom WebSocket connected; authenticating'))
     client.on('authenticated', resolveReady)
@@ -174,6 +181,8 @@ export class WeComHarnessBridge {
     } catch (error) {
       await this.stop()
       throw error
+    } finally {
+      this.cancelStartup = undefined
     }
   }
 
@@ -181,6 +190,8 @@ export class WeComHarnessBridge {
   async stop(): Promise<void> {
     if (this.stopping) return
     this.stopping = true
+    this.cancelStartup?.()
+    this.cancelStartup = undefined
     this.client?.disconnect()
     await this.conversations.dispose()
   }
@@ -202,7 +213,7 @@ export class WeComHarnessBridge {
       maxReconnectAttempts: this.config.maxReconnectAttempts,
       maxAuthFailureAttempts: this.config.maxAuthFailureAttempts,
       requestTimeout: this.config.sendTimeoutMs,
-      plug_version: 'deepseek-harness-wecom/0.1.5',
+      plug_version: 'dsh-wecom-channel/0.2.0',
     })
   }
 
@@ -224,7 +235,7 @@ export class WeComHarnessBridge {
 
   private async handleMessage(frame: WsFrame<BaseMessage>): Promise<void> {
     const message = frame.body
-    if (message === undefined || this.seen.hasOrAdd(message.msgid) || !this.allowed(message)) return
+    if (message === undefined || !this.allowed(message) || this.seen.hasOrAdd(message.msgid)) return
     try {
       const command = slashCommand(message)
       const approvalCommand = parseApprovalCommand(command?.line ?? '')
@@ -245,83 +256,15 @@ export class WeComHarnessBridge {
         await this.sendReply(frame, { text, images: [] })
         return
       }
-      if (command?.name === 'bot-ping') {
-        await this.sendReply(frame, { text: 'pong — DeepSeek Harness 企微机器人已连接。', images: [] })
-        return
-      }
-      if (command?.name === 'help' || command?.name === 'bot-help') {
-        await this.sendReply(frame, { text: this.helpText(), images: [] })
-        return
-      }
-      if (command?.name === 'new' || command?.name === 'reset') {
-        await this.conversations.reset(message)
-        await this.sendReply(frame, {
-          text: '已开启新对话。下一条消息会使用全新的 Harness 上下文，旧会话历史仍保留在网页端。',
-          images: [],
-        })
-        return
-      }
-      if (command?.name === 'bot-image-test') {
-        await this.sendReply(frame, {
-          text: '蓝色测试图片发送成功。',
-          images: [{ data: OUTBOUND_TEST_PNG, mediaType: 'image/png', name: 'wecom-image-test.png' }],
-        })
-        return
-      }
-      if (command?.name === 'bot-file-test') {
-        await this.sendMedia(
-          chatTarget(message),
-          OUTBOUND_TEST_FILE,
-          'file',
-          'wecom-file-test.txt',
-          'WeCom file',
-        )
-        await this.sendReply(frame, { text: '文本附件发送成功。', images: [] })
-        return
-      }
-      if (command?.name === 'bot-cancel') {
-        const cancelled = this.conversations.cancel(message)
-        await this.sendReply(frame, {
-          text: cancelled ? '已请求取消当前生成。' : '当前没有正在生成的回复。',
-          images: [],
-        })
-        return
-      }
-      if (command?.name === 'bot-status') {
-        await this.sendReply(frame, {
-          text: '企微长连接正常，DeepSeek Harness 会话按单聊/群聊独立持久化。',
-          images: [],
-        })
-        return
-      }
-      if (command?.name === 'export') {
-        await this.sendReply(frame, {
-          text: '/export 依赖网页下载界面，企微暂不支持。会话内容没有发送给模型。',
-          images: [],
-        })
-        return
-      }
-      if (command !== undefined && this.allowedHarnessCommands.has(command.name)) {
-        const outcome = await this.conversations.executeCommand(
-          message,
-          command.line,
-          text => this.sendReply(frame, { text, images: [] }),
-        )
-        await this.sendReply(frame, this.commandReply(command.name, outcome))
-        return
-      }
       if (command !== undefined) {
-        await this.sendReply(frame, {
-          text: `未知或未开放的命令 /${command.name}。该内容没有发送给模型；发送 /help 查看可用命令。`,
-          images: [],
-        })
+        await this.handleSlashCommand(frame, message, command)
         return
       }
 
       const reply = await this.conversations.process(
         message,
         this.requireClient(),
-        text => this.sendReply(frame, { text, images: [] }),
+        text => this.sendApprovalPrompt(frame, text),
       )
       await this.sendReply(frame, reply)
     } catch (error) {
@@ -332,6 +275,90 @@ export class WeComHarnessBridge {
       } catch (sendError) {
         this.log.error('WeCom error reply failed: %s', String(sendError))
       }
+    }
+  }
+
+  private async handleSlashCommand(
+    frame: WsFrame<BaseMessage>,
+    message: BaseMessage,
+    command: WeComSlashCommand,
+  ): Promise<void> {
+    switch (command.name) {
+      case 'bot-ping':
+        await this.sendReply(frame, { text: 'pong — DeepSeek Harness 企微机器人已连接。', images: [] })
+        return
+      case 'help':
+      case 'bot-help':
+        await this.sendReply(frame, { text: this.helpText(), images: [] })
+        return
+      case 'new':
+      case 'reset':
+        await this.conversations.reset(message)
+        await this.sendReply(frame, {
+          text: '已开启新对话。下一条消息会使用全新的 Harness 上下文，旧会话历史仍保留在网页端。',
+          images: [],
+        })
+        return
+      case 'bot-image-test':
+        await this.sendReply(frame, {
+          text: '蓝色测试图片发送成功。',
+          images: [{ data: OUTBOUND_TEST_PNG, mediaType: 'image/png', name: 'wecom-image-test.png' }],
+        })
+        return
+      case 'bot-file-test':
+        await this.sendMedia(
+          chatTarget(message),
+          OUTBOUND_TEST_FILE,
+          'file',
+          'wecom-file-test.txt',
+          'WeCom file',
+        )
+        await this.sendReply(frame, { text: '文本附件发送成功。', images: [] })
+        return
+      case 'bot-cancel': {
+        const cancelled = this.conversations.cancel(message)
+        await this.sendReply(frame, {
+          text: cancelled ? '已请求取消当前生成。' : '当前没有正在生成的回复。',
+          images: [],
+        })
+        return
+      }
+      case 'bot-status':
+        await this.sendReply(frame, {
+          text: '企微长连接正常，DeepSeek Harness 会话按单聊/群聊独立持久化。',
+          images: [],
+        })
+        return
+      case 'export':
+        await this.sendReply(frame, {
+          text: '/export 依赖网页下载界面，企微暂不支持。会话内容没有发送给模型。',
+          images: [],
+        })
+        return
+      default:
+        break
+    }
+    if (this.allowedHarnessCommands.has(command.name)) {
+      const outcome = await this.conversations.executeCommand(
+        message,
+        command.line,
+        text => this.sendApprovalPrompt(frame, text),
+      )
+      await this.sendReply(frame, this.commandReply(command.name, outcome))
+      return
+    }
+    await this.sendReply(frame, {
+      text: `未知或未开放的命令 /${command.name}。该内容没有发送给模型；发送 /help 查看可用命令。`,
+      images: [],
+    })
+  }
+
+  private async sendApprovalPrompt(frame: WsFrame<BaseMessage>, text: string): Promise<void> {
+    try {
+      await this.sendReply(frame, { text, images: [] })
+    } catch (error) {
+      this.log.warn('WeCom approval prompt send failed: %s', String(error))
+      throw error
     }
   }
 
@@ -373,9 +400,9 @@ export class WeComHarnessBridge {
   private allowed(message: BaseMessage): boolean {
     const group = message.chattype === 'group'
     const policy = group ? this.config.groupPolicy : this.config.singlePolicy
-    const allow = group ? this.config.groupAllowFrom : this.config.singleAllowFrom
+    const allow = group ? this.groupAllowFrom : this.singleAllowFrom
     if (policy === 'disabled') return false
-    return policy === 'open' || allow.includes(message.from.userid)
+    return policy === 'open' || allow.has(message.from.userid)
   }
 
   private async sendReply(frame: WsFrame<BaseMessage>, reply: ConversationReply): Promise<void> {
@@ -386,13 +413,16 @@ export class WeComHarnessBridge {
     ).slice(0, 10)
     const inlineSet = new Set(inline)
     const active = reply.images.filter(image => !inlineSet.has(image))
-    const msgItems: ReplyMsgItem[] = inline.map(image => ({
-      msgtype: 'image',
-      image: {
-        base64: Buffer.from(image.data).toString('base64'),
-        md5: createHash('md5').update(image.data).digest('hex'),
-      },
-    }))
+    const msgItems: ReplyMsgItem[] = inline.map((image) => {
+      const buf = toBuffer(image.data)
+      return {
+        msgtype: 'image',
+        image: {
+          base64: buf.toString('base64'),
+          md5: createHash('md5').update(buf).digest('hex'),
+        },
+      }
+    })
     const fallback = reply.images.length > 0 ? '图片回复' : '处理完成。'
     const text = truncateUtf8(reply.text || fallback, this.config.maxReplyBytes)
     const streamId = generateReqId('dsh')
@@ -404,17 +434,12 @@ export class WeComHarnessBridge {
 
     for (const image of active) {
       const filename = image.name?.trim() || imageFilename(image.mediaType)
-      await this.sendMedia(chatTarget(message), Buffer.from(image.data), 'image', filename, 'WeCom image')
+      await this.sendMedia(chatTarget(message), toBuffer(image.data), 'image', filename, 'WeCom image')
     }
   }
 
   private async sendLocalFile(target: string, file: OutboundFile): Promise<void> {
-    const data = await readFile(file.path)
-    if (data.byteLength > this.config.maxOutboundFileBytes) {
-      throw new Error(
-        `wecom_send_file: file is ${data.byteLength} bytes; configured limit is ${this.config.maxOutboundFileBytes} bytes`,
-      )
-    }
+    const data = await readOutboundFile(file, this.config.maxOutboundFileBytes)
     await this.sendMedia(target, data, 'file', file.name, 'WeCom file')
   }
 
@@ -444,7 +469,8 @@ export class WeComHarnessBridge {
         return await operation()
       } catch (error) {
         lastError = error
-        if (attempt < this.config.sendRetries) await new Promise(resolve => setTimeout(resolve, 250 * (attempt + 1)))
+        if (this.stopping || attempt >= this.config.sendRetries) break
+        await new Promise(resolve => setTimeout(resolve, 250 * (attempt + 1)))
       }
     }
     throw lastError
@@ -473,6 +499,9 @@ function slashCommand(message: BaseMessage): WeComSlashCommand | undefined {
       .trim()
   } else {
     return undefined
+  }
+  if (message.chattype === 'group') {
+    line = line.replace(/^@[^\s\u2005]+[\s\u2005]+/u, '')
   }
   const match = /^\/([a-z][a-z0-9_-]*)(?=$|[\t\n\r ])/iu.exec(line)
   if (match === null) return undefined

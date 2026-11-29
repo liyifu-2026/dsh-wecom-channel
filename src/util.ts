@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
-import { appendFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { isAbsolute, join, relative, sep } from 'node:path'
 import type { BaseMessage } from '@wecom/aibot-node-sdk'
 
 /** Deterministic, non-identifying DSH session id for one WeCom conversation. */
@@ -28,7 +28,8 @@ export function truncateUtf8(text: string, maxBytes: number, suffix = '\n\n[å›žå
   const normalized = text.trim()
   if (Buffer.byteLength(normalized) <= maxBytes) return normalized
   const suffixBytes = Buffer.byteLength(suffix)
-  const available = Math.max(0, maxBytes - suffixBytes)
+  const useSuffix = suffixBytes <= maxBytes
+  const available = useSuffix ? maxBytes - suffixBytes : Math.max(0, maxBytes)
   let result = ''
   let bytes = 0
   for (const codePoint of normalized) {
@@ -37,7 +38,23 @@ export function truncateUtf8(text: string, maxBytes: number, suffix = '\n\n[å›žå
     result += codePoint
     bytes += size
   }
-  return result + (suffixBytes <= maxBytes ? suffix : '')
+  return useSuffix ? result + suffix : result
+}
+
+/** Return whether `candidate` resolves outside `root`. */
+export function isOutsidePath(root: string, candidate: string): boolean {
+  const pathFromRoot = relative(root, candidate)
+  return pathFromRoot === '..' || pathFromRoot.startsWith(`..${sep}`) || isAbsolute(pathFromRoot)
+}
+
+/** Check whether an unknown error carries a specific Node/system error code. */
+export function hasErrorCode(error: unknown, code: string): boolean {
+  return typeof error === 'object' && error !== null && 'code' in error && error.code === code
+}
+
+/** Return a zero-copy Buffer view over `data` (or `data` itself when already a Buffer). */
+export function toBuffer(data: Uint8Array): Buffer {
+  return Buffer.isBuffer(data) ? data : Buffer.from(data.buffer, data.byteOffset, data.byteLength)
 }
 
 /** Promise timeout with a stable, caller-facing label. */
@@ -82,11 +99,13 @@ export class SeenMessageIds {
  */
 export function logChannelError(context: string, error: unknown): void {
   try {
+    const dir = join(homedir(), '.dsh')
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
     const detail = error instanceof Error ? (error.stack ?? error.message) : String(error)
     appendFileSync(
-      join(homedir(), '.dsh', 'wecom-channel-errors.log'),
+      join(dir, 'wecom-channel-errors.log'),
       `${new Date().toISOString()} ${context}: ${detail}\n`,
-      'utf8',
+      { encoding: 'utf8', mode: 0o600 },
     )
   } catch {
     // Diagnostics must never break message handling.

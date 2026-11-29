@@ -33,6 +33,11 @@ export async function inboundContent(
   collectQuotedContent(message, textParts, images, files)
 
   const selectedImages = images.slice(0, ctx.attachments.imageLimits.maxImagesPerMessage)
+  if (images.length > selectedImages.length) {
+    textParts.push(
+      `[Note: ${images.length - selectedImages.length} additional WeCom image(s) omitted due to the ${ctx.attachments.imageLimits.maxImagesPerMessage}-image per-message limit.]`,
+    )
+  }
   const imageBlocks: ContentBlock[] = []
   let totalImageBytes = 0
   for (const image of selectedImages) {
@@ -104,7 +109,7 @@ function collectMessageContent(
       pushText(text, message.text?.content)
       break
     case 'image':
-      if (message.image !== undefined) images.push(message.image)
+      if (message.image?.url) images.push(message.image)
       break
     case 'mixed':
       collectMixed(message.mixed?.msg_item ?? [], text, images)
@@ -132,7 +137,7 @@ function collectQuotedContent(
   const quote = message.quote
   if (quote === undefined) return
   if (quote.msgtype === 'text') pushText(text, quote.text?.content, '[Quoted text]\n')
-  if (quote.msgtype === 'image' && quote.image !== undefined) images.push(quote.image)
+  if (quote.msgtype === 'image' && quote.image?.url) images.push(quote.image)
   if (quote.msgtype === 'mixed') collectMixed(quote.mixed?.msg_item ?? [], text, images, '[Quoted text]\n')
   if (quote.msgtype === 'voice') pushText(text, quote.voice?.content, '[Quoted voice transcription]\n')
   if (quote.msgtype === 'file' && quote.file?.url) {
@@ -148,7 +153,7 @@ function collectMixed(
 ): void {
   for (const item of items) {
     if (item.msgtype === 'text') pushText(text, item.text?.content, prefix)
-    if (item.msgtype === 'image' && item.image !== undefined) images.push(item.image)
+    if (item.msgtype === 'image' && item.image?.url) images.push(item.image)
   }
 }
 
@@ -167,12 +172,13 @@ export function detectImageMediaType(data: Uint8Array): ImageMediaType {
   if (startsWith(data, [0xff, 0xd8, 0xff])) return 'image/jpeg'
   if (startsWith(data, [0x47, 0x49, 0x46, 0x38])) return 'image/gif'
   if (
-    startsWith(data, [0x52, 0x49, 0x46, 0x46])
+    data.byteLength >= 12
+    && startsWith(data, [0x52, 0x49, 0x46, 0x46])
     && data[8] === 0x57 && data[9] === 0x45 && data[10] === 0x42 && data[11] === 0x50
   ) return 'image/webp'
   throw new Error('WeCom image has an unsupported or unrecognized format')
 }
 
 function startsWith(data: Uint8Array, prefix: readonly number[]): boolean {
-  return prefix.every((byte, index) => data[index] === byte)
+  return data.byteLength >= prefix.length && prefix.every((byte, index) => data[index] === byte)
 }

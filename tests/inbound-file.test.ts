@@ -49,4 +49,14 @@ describe('saveInboundFile', () => {
       .rejects.toThrow('must be absolute')
     expect(dirname(root)).toBe(tmpdir())
   })
+
+  it('guards against Windows reserved filenames and trailing dots after truncation', async () => {
+    const root = await temporaryDirectory()
+    const reserved = await saveInboundFile(root, 'conversation', Buffer.from('con'), 'CON.txt', 100)
+    expect(reserved.name).toBe('_CON.txt')
+
+    const dotted = await saveInboundFile(root, 'conversation', Buffer.from('dots'), `${'a'.repeat(178)}. .txt`, 100)
+    expect(Buffer.byteLength(dotted.name)).toBeLessThanOrEqual(180)
+    expect(dotted.name).not.toMatch(/[. ]$/u)
+  })
 })

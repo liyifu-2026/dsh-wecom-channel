@@ -1,5 +1,15 @@
+import { resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { chatTarget, SeenMessageIds, sessionIdFor, truncateUtf8, withTimeout } from '../src/util.js'
+import {
+  chatTarget,
+  hasErrorCode,
+  isOutsidePath,
+  SeenMessageIds,
+  sessionIdFor,
+  toBuffer,
+  truncateUtf8,
+  withTimeout,
+} from '../src/util.js'
 
 describe('sessionIdFor', () => {
   it('is stable per single-chat peer without exposing the userid', () => {
@@ -25,6 +35,31 @@ describe('truncateUtf8', () => {
     expect(truncateUtf8(' 甲😀乙 ', 8, '…')).toBe('甲…')
     expect(Buffer.byteLength(truncateUtf8('甲😀乙', 8, '…'))).toBeLessThanOrEqual(8)
     expect(truncateUtf8(' short ', 20)).toBe('short')
+    expect(truncateUtf8('abcdef', 3, '...more')).toBe('abc')
+    expect(truncateUtf8('甲乙', 4, '...more')).toBe('甲')
+  })
+})
+
+describe('path and error helpers', () => {
+  it('checks root containment accurately', () => {
+    const root = resolve('sandbox-root')
+    expect(isOutsidePath(root, root)).toBe(false)
+    expect(isOutsidePath(root, resolve(root, 'nested', 'file.txt'))).toBe(false)
+    expect(isOutsidePath(root, resolve(root, '..', 'outside.txt'))).toBe(true)
+  })
+
+  it('matches system error codes and converts Uint8Array without copying', () => {
+    expect(hasErrorCode(Object.assign(new Error('missing'), { code: 'ENOENT' }), 'ENOENT')).toBe(true)
+    expect(hasErrorCode(new Error('plain'), 'ENOENT')).toBe(false)
+
+    const existing = Buffer.from([1, 2, 3])
+    expect(toBuffer(existing)).toBe(existing)
+
+    const slice = new Uint8Array([10, 20, 30, 40]).subarray(1, 3)
+    const view = toBuffer(slice)
+    expect(Buffer.isBuffer(view)).toBe(true)
+    expect([...view]).toEqual([20, 30])
+    expect(view.buffer).toBe(slice.buffer)
   })
 })
 

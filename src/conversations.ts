@@ -4,8 +4,11 @@ import type {} from '@deepseek-ai/dsh-agent-preset-registry'
 import type {} from '@deepseek-ai/dsh-agent-default-model'
 import type { CommandExecution } from '@deepseek-ai/dsh-commands'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
-import type {} from '@deepseek-ai/dsh-session-persistence'
+import { SessionId, type SessionEvent, type SessionLogOffset } from '@deepseek-ai/dsh-session'
+import {
+  SessionAlreadyExistsError,
+  SessionPersistenceNotFoundError,
+} from '@deepseek-ai/dsh-session-persistence'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { BaseMessage } from '@wecom/aibot-node-sdk'
@@ -49,6 +52,7 @@ export class ConversationManager {
   private readonly generations = new Map<string, number>()
   private readonly approvals: WeComApprovalRegistry
   private persistedIds = new Set<string>()
+  private disposed = false
 
   constructor(
     private readonly ctx: Context,
@@ -61,7 +65,9 @@ export class ConversationManager {
   /** Snapshot persisted identities once before accepting traffic. */
   async initialize(): Promise<void> {
     const headers = await this.ctx.sessionPersistence.list()
-    this.persistedIds = new Set(headers.map(entry => String(entry.header.id)))
+    this.persistedIds = new Set(
+      headers.map(entry => String(entry.header?.id ?? '').trim()).filter(Boolean),
+    )
   }
 
   /** Process one inbound message after earlier work in the same WeCom conversation. */
@@ -102,41 +108,32 @@ export class ConversationManager {
       Promise.reject(new Error('WeCom approval prompt sender is unavailable')),
   ): Promise<ConversationCommandReply> {
     const baseId = sessionIdFor(this.config.accountId, message)
-    return this.enqueue(baseId, async () => {
-      const id = this.currentSessionId(baseId)
-      const binding = await this.getOrCreate(id)
-      const agent = binding.agent
-      await withTimeout(
-        agent.whenIdle(),
-        this.config.responseTimeoutMs,
-        'DeepSeek Harness conversation availability',
-      )
-      const start = agent.session.seq
-      const controller = new AbortController()
-      const timer = setTimeout(() => {
-        controller.abort(new Error(`DeepSeek Harness command timed out after ${this.config.responseTimeoutMs}ms`))
-      }, this.config.responseTimeoutMs)
-      this.activeTurns.set(id, chatTarget(message))
-      const stopApprovalAnswerer = agent.ctx.on(
-        'approval/request',
-        request => this.approvals.request(id, request, sendApprovalPrompt),
-        { prepend: true },
-      )
-      try {
-        const execution = await this.ctx.commands.execute(agent, line, [], controller.signal)
-        if (execution === undefined) return { execution, response: undefined }
-        await withTimeout(agent.whenIdle(), this.config.responseTimeoutMs, 'DeepSeek Harness command response')
-        const events = agent.session.snapshotEvents(start)
-        const response = events.some(event => event.type === 'assistant/message')
-          ? await this.collectReply(agent, events)
-          : undefined
-        return { execution, response }
-      } finally {
-        stopApprovalAnswerer()
-        clearTimeout(timer)
-        this.activeTurns.delete(id)
-      }
-    })
+    return this.enqueue(baseId, () =>
+      this.runScopedTurn(this.currentSessionId(baseId), message, sendApprovalPrompt, async (agent, start) => {
+        const deadline = Date.now() + this.config.responseTimeoutMs
+        const controller = new AbortController()
+        const timer = setTimeout(() => {
+          controller.abort(new Error(`DeepSeek Harness command timed out after ${this.config.responseTimeoutMs}ms`))
+        }, this.config.responseTimeoutMs)
+        try {
+          const execution = await this.ctx.commands.execute(agent, line, [], controller.signal)
+          if (execution === undefined) return { execution, response: undefined }
+          const remainingMs = Math.max(1, deadline - Date.now())
+          try {
+            await withTimeout(agent.whenIdle(), remainingMs, 'DeepSeek Harness command response')
+          } catch (error) {
+            this.cancelAgentOnTimeout(agent)
+            throw error
+          }
+          const events = agent.session.snapshotEvents(start)
+          const response = events.some(event => event.type === 'assistant/message')
+            ? await this.collectReply(events)
+            : undefined
+          return { execution, response }
+        } finally {
+          clearTimeout(timer)
+        }
+      }))
   }
 
   /** Cancel active work for one WeCom conversation. */
@@ -158,7 +155,18 @@ export class ConversationManager {
 
   /** Dispose every bridge-owned Agent after queued message work settles. */
   async dispose(): Promise<void> {
+    this.disposed = true
     this.approvals.cancelAll()
+    for (const id of this.activeTurns.keys()) {
+      const agent = this.bindings.get(id)?.agent ?? this.ctx.agents.get(SessionId(id))
+      if (agent !== undefined && agent.status !== 'idle') {
+        try {
+          agent.cancel?.({ kind: 'disposed' })
+        } catch {
+          // Best-effort cancellation during teardown.
+        }
+      }
+    }
     await Promise.allSettled(this.queues.values())
     await Promise.allSettled([...this.bindings.values()].map(binding => binding.release()))
     this.bindings.clear()
@@ -167,8 +175,11 @@ export class ConversationManager {
 
   private enqueue<T>(baseId: string, operation: () => Promise<T>): Promise<T> {
     const previous = this.queues.get(baseId) ?? Promise.resolve()
-    const current = previous.catch(() => undefined).then(operation)
-    const tracked = current.finally(() => {
+    const current = previous.catch(() => undefined).then(() => {
+      if (this.disposed) throw new Error('wecom-channel: conversation manager is disposed')
+      return operation()
+    })
+    const tracked = current.then(() => undefined, () => undefined).finally(() => {
       if (this.queues.get(baseId) === tracked) this.queues.delete(baseId)
     })
     this.queues.set(baseId, tracked)
@@ -196,15 +207,14 @@ export class ConversationManager {
     return generation
   }
 
-  private async processNow(
+  private async runScopedTurn<T>(
     id: string,
     message: BaseMessage,
-    client: WeComDownloadPort,
     sendApprovalPrompt: (text: string) => Promise<void>,
-  ): Promise<ConversationReply> {
+    action: (agent: Agent, startSeq: SessionLogOffset) => Promise<T>,
+  ): Promise<T> {
     const binding = await this.getOrCreate(id)
     const agent = binding.agent
-    const content = await inboundContent(this.ctx, this.config, client, message, await this.includeImages(agent))
     await withTimeout(agent.whenIdle(), this.config.responseTimeoutMs, 'DeepSeek Harness conversation availability')
     const start = agent.session.seq
     this.activeTurns.set(id, chatTarget(message))
@@ -214,22 +224,53 @@ export class ConversationManager {
       { prepend: true },
     )
     try {
-      agent.followup(createUserMessage({ content, source: { kind: 'user' } }))
-      await withTimeout(agent.whenIdle(), this.config.responseTimeoutMs, 'DeepSeek Harness response')
-      return await this.collectReply(agent, agent.session.snapshotEvents(start))
+      return await action(agent, start)
     } finally {
       stopApprovalAnswerer()
+      this.approvals.cancelConversation(id)
       this.activeTurns.delete(id)
     }
+  }
+
+  private cancelAgentOnTimeout(agent: Agent): void {
+    try {
+      agent.cancel?.({ kind: 'hook', reason: 'wecom-response-timeout' })
+    } catch {
+      // Best-effort cancellation on timeout must not mask the timeout error.
+    }
+  }
+
+  private async processNow(
+    id: string,
+    message: BaseMessage,
+    client: WeComDownloadPort,
+    sendApprovalPrompt: (text: string) => Promise<void>,
+  ): Promise<ConversationReply> {
+    return this.runScopedTurn(id, message, sendApprovalPrompt, async (agent, start) => {
+      const content = await inboundContent(this.ctx, this.config, client, message, await this.includeImages(agent))
+      agent.followup(createUserMessage({ content, source: { kind: 'user' } }))
+      try {
+        await withTimeout(agent.whenIdle(), this.config.responseTimeoutMs, 'DeepSeek Harness response')
+      } catch (error) {
+        this.cancelAgentOnTimeout(agent)
+        throw error
+      }
+      return await this.collectReply(agent.session.snapshotEvents(start))
+    })
   }
 
   private async includeImages(agent: Agent): Promise<boolean> {
     if (this.config.imageInputMode === 'always') return true
     if (this.config.imageInputMode === 'never') return false
-    const { provider, model } = agent.options
+    const selection = agent.model?.current() ?? agent.options
+    const { provider, model } = selection
     if (provider === undefined || model === undefined) return false
-    const info = await this.ctx.llm.resolveModelInfo(provider, model)
-    return info.inputModalities?.includes('image') ?? false
+    try {
+      const info = await this.ctx.llm.resolveModelInfo(provider, model)
+      return info.inputModalities?.includes('image') ?? false
+    } catch {
+      return false
+    }
   }
 
   private async getOrCreate(id: string): Promise<ConversationAgentBinding> {
@@ -257,40 +298,57 @@ export class ConversationManager {
 
     const current = this.ctx.agentDefaultModel.currentSelection()
     const agentOptions = { provider: current.provider, model: current.model }
+    const agentPreset = this.resolveAgentPreset()
     if (this.persistedIds.has(id)) {
-      // DSH 0.2.x removed `sessionPersistence.inspect()`, and the preset recorded
-      // in a stored session is only a convenience: the channel's configured
-      // preset is authoritative here, so resume never depends on that reader.
-      const agentPreset = this.resolveAgentPreset()
-      try {
-        return this.ownAgent(await this.ctx.agents.resume({
-          resumeSessionId: sessionId,
-          agentOptions,
-          setup: agentCtx => this.setupAgent(agentCtx, agentPreset, id),
-        }))
-      } catch (error) {
-        const raced = this.ctx.agents.get(sessionId)
-        if (raced !== undefined) return this.borrowAgent(raced, id)
-        throw error
-      }
+      const resumed = await this.tryResume(sessionId, id, agentPreset, agentOptions)
+      if (resumed !== undefined) return resumed
     }
 
-    const agentPreset = this.resolveAgentPreset()
-    let handle: AgentHandle
     try {
-      handle = await this.ctx.agents.create({
+      const handle = await this.ctx.agents.create({
         sessionId,
         meta: { cwd: this.config.cwd, agentPreset },
         agentOptions,
         setup: agentCtx => this.setupAgent(agentCtx, agentPreset, id),
       })
+      this.persistedIds.add(id)
+      return this.ownAgent(handle)
     } catch (error) {
       const raced = this.ctx.agents.get(sessionId)
       if (raced !== undefined) return this.borrowAgent(raced, id)
+      if (isNamedError(error, SessionAlreadyExistsError, 'SessionAlreadyExistsError')) {
+        this.persistedIds.add(id)
+        const resumed = await this.tryResume(sessionId, id, agentPreset, agentOptions)
+        if (resumed !== undefined) return resumed
+      }
       throw error
     }
-    this.persistedIds.add(id)
-    return this.ownAgent(handle)
+  }
+
+  private async tryResume(
+    sessionId: SessionId,
+    id: string,
+    agentPreset: string,
+    agentOptions: { provider: string; model: string },
+  ): Promise<ConversationAgentBinding | undefined> {
+    // DSH 0.2.x removed `sessionPersistence.inspect()`, and the preset recorded
+    // in a stored session is only a convenience: the channel's configured
+    // preset is authoritative here, so resume never depends on that reader.
+    try {
+      return this.ownAgent(await this.ctx.agents.resume({
+        resumeSessionId: sessionId,
+        agentOptions,
+        setup: agentCtx => this.setupAgent(agentCtx, agentPreset, id),
+      }))
+    } catch (error) {
+      const raced = this.ctx.agents.get(sessionId)
+      if (raced !== undefined) return this.borrowAgent(raced, id)
+      if (isNamedError(error, SessionPersistenceNotFoundError, 'SessionPersistenceNotFoundError')) {
+        this.persistedIds.delete(id)
+        return undefined
+      }
+      throw error
+    }
   }
 
   private ownAgent(handle: AgentHandle): ConversationAgentBinding {
@@ -378,7 +436,7 @@ export class ConversationManager {
     }))
   }
 
-  private async collectReply(agent: Agent, events: readonly SessionEvent[]): Promise<ConversationReply> {
+  private async collectReply(events: readonly SessionEvent[]): Promise<ConversationReply> {
     const texts: string[] = []
     const images: ConversationReply['images'] = []
     for (const event of events) {
@@ -396,13 +454,31 @@ export class ConversationManager {
       }
     }
 
-    const finalTurn = [...events].reverse().find(event => event.type === 'turn/end')
-    if (texts.length === 0 && finalTurn?.type === 'turn/end' && finalTurn.data.reason.kind === 'error') {
+    let finalTurn: Extract<SessionEvent, { type: 'turn/end' }> | undefined
+    for (let index = events.length - 1; index >= 0; index -= 1) {
+      const event = events[index]
+      if (event?.type === 'turn/end') {
+        finalTurn = event
+        break
+      }
+    }
+    if (texts.length === 0 && finalTurn?.data.reason.kind === 'error') {
       return { text: `处理失败（${finalTurn.data.reason.error.code}），请稍后重试。`, images }
+    }
+    if (texts.length === 0 && images.length === 0 && finalTurn?.data.reason.kind === 'aborted') {
+      return { text: '已取消当前生成。', images }
     }
     if (texts.length === 0 && images.length === 0) {
       return { text: '处理完成，但没有生成可发送的内容。', images }
     }
     return { text: texts.join('\n\n'), images }
   }
+}
+
+function isNamedError(
+  error: unknown,
+  ErrorClass: abstract new (...args: never[]) => Error,
+  expectedName: string,
+): boolean {
+  return error instanceof ErrorClass || (error instanceof Error && error.name === expectedName)
 }

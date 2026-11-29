@@ -2,7 +2,7 @@ import { mkdtemp, mkdir, realpath, rm, symlink, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { resolveOutboundFile } from '../src/outbound-file.js'
+import { readOutboundFile, resolveOutboundFile } from '../src/outbound-file.js'
 
 const cleanup: string[] = []
 
@@ -56,5 +56,16 @@ describe('resolveOutboundFile', () => {
 
     await expect(resolveOutboundFile(workspace, 'folder', 100)).rejects.toThrow('not a regular file')
     await expect(resolveOutboundFile(workspace, 'large.txt', 4)).rejects.toThrow('configured limit is 4 bytes')
+  })
+
+  it('reads an outbound file within maxBytes and rejects concurrent growth past the limit', async () => {
+    const workspace = await temporaryDirectory()
+    const filePath = join(workspace, 'growing.txt')
+    await writeFile(filePath, 'ok')
+    const resolved = await resolveOutboundFile(workspace, 'growing.txt', 10)
+
+    await expect(readOutboundFile(resolved, 10)).resolves.toEqual(Buffer.from('ok'))
+    await writeFile(filePath, '12345678901')
+    await expect(readOutboundFile(resolved, 10)).rejects.toThrow('configured limit is 10 bytes')
   })
 })
