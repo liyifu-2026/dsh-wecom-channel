@@ -20,6 +20,7 @@ import {
   type WsFrameHeaders,
 } from '@wecom/aibot-node-sdk'
 import { parseApprovalCommand } from './approvals.js'
+import { logChannelError } from './util.js'
 import type { Config } from './config.js'
 import {
   ConversationManager,
@@ -155,8 +156,16 @@ export class WeComHarnessBridge {
     client.on('event.disconnected_event', () => {
       if (!this.stopping) this.log.error('WeCom connection was replaced by another client for this Bot ID')
     })
-    client.on('message', async frame => this.handleMessage(frame))
-    client.on('event.enter_chat', async frame => this.handleWelcome(frame))
+    // DSH treats a rejected listener promise as a fatal host error; never let a
+    // handler escape unhandled, and always leave a durable trace.
+    client.on('message', frame => this.handleMessage(frame).catch(error => {
+      this.log.error('WeCom message handler rejected: %s', String(error))
+      logChannelError('handleMessage', error)
+    }))
+    client.on('event.enter_chat', frame => this.handleWelcome(frame).catch(error => {
+      this.log.error('WeCom welcome handler rejected: %s', String(error))
+      logChannelError('handleWelcome', error)
+    }))
 
     try {
       client.connect()
@@ -317,6 +326,7 @@ export class WeComHarnessBridge {
       await this.sendReply(frame, reply)
     } catch (error) {
       this.log.error('WeCom message %s failed: %s', message.msgid, String(error))
+      logChannelError('handleMessage-caught', error)
       try {
         await this.sendReply(frame, { text: '处理消息时发生错误，请稍后重试。', images: [] })
       } catch (sendError) {

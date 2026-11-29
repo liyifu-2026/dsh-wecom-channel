@@ -35,9 +35,17 @@ describe('resolveOutboundFile', () => {
     const secret = join(parent, 'secret.txt')
     await mkdir(workspace)
     await writeFile(secret, 'secret')
-    await symlink(secret, join(workspace, 'link.txt'))
 
     await expect(resolveOutboundFile(workspace, '../secret.txt', 100)).rejects.toThrow('outside configured cwd')
+
+    // Windows only allows symlinks with developer mode or elevation.
+    const link = join(workspace, 'link.txt')
+    try {
+      await symlink(secret, link)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'EPERM') return
+      throw error
+    }
     await expect(resolveOutboundFile(workspace, 'link.txt', 100)).rejects.toThrow('outside configured cwd')
   })
 

@@ -99,7 +99,7 @@ function agentContext(
   const agent = {
     status: 'idle',
     options: { provider: 'deepseek', model: 'deepseek-chat' },
-    session: { events },
+    session: { get seq() { return events.length }, snapshotEvents: (from = 0) => events.slice(from) },
     ctx: { on: vi.fn(() => vi.fn()) },
     followup: vi.fn(() => {
       events.push({
@@ -257,7 +257,7 @@ describe('WeComHarnessBridge', () => {
     await bridge.start()
     await client.message(textMessage('/GOAL Keep API Names', 'm-goal'))
 
-    expect(execute).toHaveBeenCalledWith(expect.anything(), '/goal Keep API Names', expect.any(AbortSignal))
+    expect(execute).toHaveBeenCalledWith(expect.anything(), '/goal Keep API Names', [], expect.any(AbortSignal))
     expect(client.replies[0]?.content).toBe('目标已更新。')
     await bridge.stop()
   })

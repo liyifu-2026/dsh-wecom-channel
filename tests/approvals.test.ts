@@ -1,4 +1,4 @@
-import { CallId } from '@deepseek-ai/dsh-llm'
+import { ToolCallId } from '@deepseek-ai/dsh-llm/brand'
 import { describe, expect, it, vi } from 'vitest'
 import {
   formatApprovalPrompt,
@@ -10,17 +10,17 @@ function request(signal?: AbortSignal): never {
   return {
     agent: {
       session: {
-        events: [{
+        snapshotEvents: () => [{
           type: 'tool/call',
           data: {
-            callId: CallId('call-approval'),
+            callId: ToolCallId('call-approval'),
             name: 'bash',
             arguments: JSON.stringify({ command: 'ls -la' }),
           },
         }],
       },
     },
-    callId: CallId('call-approval'),
+    callId: ToolCallId('call-approval'),
     toolName: 'bash',
     reason: 'Run a command',
     signal,

@@ -15,6 +15,9 @@ import { randomInt } from "crypto";
 
 // src/util.ts
 import { createHash } from "crypto";
+import { appendFileSync } from "fs";
+import { homedir } from "os";
+import { join } from "path";
 function sessionIdFor(accountId, message) {
   const scope = message.chattype === "group" ? "group" : "single";
   const peer = scope === "group" ? message.chatid : message.from.userid;
@@ -73,6 +76,18 @@ var SeenMessageIds = class {
     return false;
   }
 };
+function logChannelError(context, error) {
+  try {
+    const detail = error instanceof Error ? error.stack ?? error.message : String(error);
+    appendFileSync(
+      join(homedir(), ".dsh", "wecom-channel-errors.log"),
+      `${(/* @__PURE__ */ new Date()).toISOString()} ${context}: ${detail}
+`,
+      "utf8"
+    );
+  } catch {
+  }
+}
 
 // src/approvals.ts
 function parseApprovalCommand(text) {
@@ -166,7 +181,7 @@ function formatApprovalPrompt(request, code, timeoutMs) {
   ].join("\n");
 }
 function approvalDetail(request) {
-  const call = request.callId === void 0 ? void 0 : [...request.agent.session.events].reverse().find((event) => event.type === "tool/call" && event.data.callId === request.callId);
+  const call = request.callId === void 0 ? void 0 : [...request.agent.session.snapshotEvents()].reverse().find((event) => event.type === "tool/call" && event.data.callId === request.callId);
   if (call?.type === "tool/call") {
     try {
       const parsed = JSON.parse(call.data.arguments);
@@ -187,7 +202,6 @@ function isRecord(value) {
 }
 
 // src/conversations.ts
-import { resolveSessionPreset } from "@deepseek-ai/dsh-agent-presets";
 import { createUserMessage } from "@deepseek-ai/dsh-llm";
 import { SessionId } from "@deepseek-ai/dsh-session";
 import { defineTool } from "@deepseek-ai/dsh-tools";
@@ -195,7 +209,7 @@ import { defineTool } from "@deepseek-ai/dsh-tools";
 // src/inbound-file.ts
 import { createHash as createHash2 } from "crypto";
 import { chmod, mkdir, readFile, realpath, writeFile } from "fs/promises";
-import { isAbsolute, join, relative, sep } from "path";
+import { isAbsolute, join as join2, relative, sep } from "path";
 var MAX_STORED_FILENAME_BYTES = 180;
 function isExists(error) {
   return typeof error === "object" && error !== null && "code" in error && error.code === "EEXIST";
@@ -226,7 +240,7 @@ async function saveInboundFile(root, conversationId, data, filename, maxBytes) {
   await chmod(canonicalRoot, 448);
   const conversationKey = createHash2("sha256").update(conversationId).digest("hex").slice(0, 32);
   const digest = createHash2("sha256").update(data).digest("hex");
-  const directory = join(canonicalRoot, conversationKey, digest);
+  const directory = join2(canonicalRoot, conversationKey, digest);
   await mkdir(directory, { recursive: true, mode: 448 });
   const canonicalDirectory = await realpath(directory);
   if (isOutside(canonicalRoot, canonicalDirectory)) {
@@ -234,7 +248,7 @@ async function saveInboundFile(root, conversationId, data, filename, maxBytes) {
   }
   await chmod(canonicalDirectory, 448);
   const name2 = safeFilename(filename, digest);
-  const path = join(canonicalDirectory, name2);
+  const path = join2(canonicalDirectory, name2);
   try {
     await writeFile(path, data, { flag: "wx", mode: 384 });
   } catch (error) {
@@ -436,7 +450,7 @@ var ConversationManager = class {
   /** Snapshot persisted identities once before accepting traffic. */
   async initialize() {
     const headers = await this.ctx.sessionPersistence.list();
-    this.persistedIds = new Set(headers.map((header) => String(header.id)));
+    this.persistedIds = new Set(headers.map((entry) => String(entry.header.id)));
   }
   /** Process one inbound message after earlier work in the same WeCom conversation. */
   process(message, client, sendApprovalPrompt = () => Promise.reject(new Error("WeCom approval prompt sender is unavailable"))) {
@@ -472,7 +486,7 @@ var ConversationManager = class {
         this.config.responseTimeoutMs,
         "DeepSeek Harness conversation availability"
       );
-      const start = agent.session.events.length;
+      const start = agent.session.seq;
       const controller = new AbortController();
       const timer = setTimeout(() => {
         controller.abort(new Error(`DeepSeek Harness command timed out after ${this.config.responseTimeoutMs}ms`));
@@ -484,10 +498,10 @@ var ConversationManager = class {
         { prepend: true }
       );
       try {
-        const execution = await this.ctx.commands.execute(agent, line, controller.signal);
+        const execution = await this.ctx.commands.execute(agent, line, [], controller.signal);
         if (execution === void 0) return { execution, response: void 0 };
         await withTimeout(agent.whenIdle(), this.config.responseTimeoutMs, "DeepSeek Harness command response");
-        const events = agent.session.events.slice(start);
+        const events = agent.session.snapshotEvents(start);
         const response = events.some((event) => event.type === "assistant/message") ? await this.collectReply(agent, events) : void 0;
         return { execution, response };
       } finally {
@@ -553,7 +567,7 @@ var ConversationManager = class {
     const agent = binding.agent;
     const content = await inboundContent(this.ctx, this.config, client, message, await this.includeImages(agent));
     await withTimeout(agent.whenIdle(), this.config.responseTimeoutMs, "DeepSeek Harness conversation availability");
-    const start = agent.session.events.length;
+    const start = agent.session.seq;
     this.activeTurns.set(id, chatTarget(message));
     const stopApprovalAnswerer = agent.ctx.on(
       "approval/request",
@@ -563,7 +577,7 @@ var ConversationManager = class {
     try {
       agent.followup(createUserMessage({ content, source: { kind: "user" } }));
       await withTimeout(agent.whenIdle(), this.config.responseTimeoutMs, "DeepSeek Harness response");
-      return await this.collectReply(agent, agent.session.events.slice(start));
+      return await this.collectReply(agent, agent.session.snapshotEvents(start));
     } finally {
       stopApprovalAnswerer();
       this.activeTurns.delete(id);
@@ -600,11 +614,7 @@ var ConversationManager = class {
     const current = this.ctx.agentDefaultModel.currentSelection();
     const agentOptions = { provider: current.provider, model: current.model };
     if (this.persistedIds.has(id)) {
-      const inspected = await this.ctx.sessionPersistence.inspect(sessionId);
-      const agentPreset2 = resolveSessionPreset({
-        header: inspected.meta,
-        events: inspected.events
-      }) ?? this.resolveAgentPreset();
+      const agentPreset2 = this.resolveAgentPreset();
       try {
         return this.ownAgent(await this.ctx.agents.resume({
           resumeSessionId: sessionId,
@@ -822,8 +832,14 @@ var WeComHarnessBridge = class {
     client.on("event.disconnected_event", () => {
       if (!this.stopping) this.log.error("WeCom connection was replaced by another client for this Bot ID");
     });
-    client.on("message", async (frame) => this.handleMessage(frame));
-    client.on("event.enter_chat", async (frame) => this.handleWelcome(frame));
+    client.on("message", (frame) => this.handleMessage(frame).catch((error) => {
+      this.log.error("WeCom message handler rejected: %s", String(error));
+      logChannelError("handleMessage", error);
+    }));
+    client.on("event.enter_chat", (frame) => this.handleWelcome(frame).catch((error) => {
+      this.log.error("WeCom welcome handler rejected: %s", String(error));
+      logChannelError("handleWelcome", error);
+    }));
     try {
       client.connect();
       await withTimeout(ready.promise, this.config.startupTimeoutMs, "WeCom authentication");
@@ -974,6 +990,7 @@ var WeComHarnessBridge = class {
       await this.sendReply(frame, reply);
     } catch (error) {
       this.log.error("WeCom message %s failed: %s", message.msgid, String(error));
+      logChannelError("handleMessage-caught", error);
       try {
         await this.sendReply(frame, { text: "\u5904\u7406\u6D88\u606F\u65F6\u53D1\u751F\u9519\u8BEF\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002", images: [] });
       } catch (sendError) {
@@ -1116,10 +1133,10 @@ function imageFilename(mediaType) {
 
 // src/config.ts
 import { tmpdir } from "os";
-import { join as join2 } from "path";
+import { join as join3 } from "path";
 import z from "@deepseek-ai/schemastery";
 var WECOM_FILE_MAX_BYTES = 20 * 1024 * 1024;
-var DEFAULT_WECOM_INBOUND_FILE_DIRECTORY = join2(
+var DEFAULT_WECOM_INBOUND_FILE_DIRECTORY = join3(
   tmpdir(),
   `deepseek-harness-wecom-${typeof process.getuid === "function" ? process.getuid() : "current-user"}`,
   "inbound"

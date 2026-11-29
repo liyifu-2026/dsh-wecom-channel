@@ -1,4 +1,7 @@
 import { createHash } from 'node:crypto'
+import { appendFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 import type { BaseMessage } from '@wecom/aibot-node-sdk'
 
 /** Deterministic, non-identifying DSH session id for one WeCom conversation. */
@@ -68,5 +71,24 @@ export class SeenMessageIds {
       this.ids.delete(oldest)
     }
     return false
+  }
+}
+
+/** Append one channel failure to `~/.dsh/wecom-channel-errors.log`.
+ *
+ * DSH treats a rejected WebSocket listener promise as fatal for the whole host,
+ * so every failure path also leaves a durable trace here instead of only in the
+ * desktop console.
+ */
+export function logChannelError(context: string, error: unknown): void {
+  try {
+    const detail = error instanceof Error ? (error.stack ?? error.message) : String(error)
+    appendFileSync(
+      join(homedir(), '.dsh', 'wecom-channel-errors.log'),
+      `${new Date().toISOString()} ${context}: ${detail}\n`,
+      'utf8',
+    )
+  } catch {
+    // Diagnostics must never break message handling.
   }
 }

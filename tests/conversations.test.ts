@@ -30,7 +30,7 @@ describe('ConversationManager', () => {
     const agent = {
       status: 'idle',
       options: { provider: 'deepseek', model: 'deepseek-chat' },
-      session: { events },
+      session: { get seq() { return events.length }, snapshotEvents: (from = 0) => events.slice(from) },
       ctx: { on: vi.fn(() => vi.fn()) },
       followup: vi.fn(() => {
         promptDuringTurn = promptText?.() ?? ''
@@ -79,7 +79,7 @@ describe('ConversationManager', () => {
     expect(dispose).toHaveBeenCalledOnce()
   })
 
-  it('restores the recorded agent preset before resuming a conversation', async () => {
+  it('resumes a persisted conversation with the channel preset', async () => {
     const config = testConfig()
     const message = textMessage('u2', 'm2')
     const id = `${sessionIdFor(config.accountId, message)}-n2`
@@ -87,7 +87,7 @@ describe('ConversationManager', () => {
     const agent = {
       status: 'idle',
       options: { provider: 'deepseek', model: 'deepseek-chat' },
-      session: { events },
+      session: { get seq() { return events.length }, snapshotEvents: (from = 0) => events.slice(from) },
       ctx: { on: vi.fn(() => vi.fn()) },
       followup: vi.fn(() => {
         events.push({
@@ -106,12 +106,8 @@ describe('ConversationManager', () => {
       await options.setup?.({ systemPrompt: { section }, tools: { register } } as never)
       return { agent, dispose }
     })
-    const inspect = vi.fn(async () => ({
-      meta: { version: 0, id, createdAt: 1, cwd: config.cwd, agentPreset: 'minimal' },
-      events: [],
-    }))
     const ctx = {
-      sessionPersistence: { list: vi.fn(async () => [{ id }]), inspect },
+      sessionPersistence: { list: vi.fn(async () => [{ header: { id } }]) },
       agentDefaultModel: { currentSelection: vi.fn(() => ({ provider: 'deepseek', model: 'deepseek-chat' })) },
       agentPresets: { defaultId: 'standard', mount },
       llm: { resolveModelInfo: vi.fn(async () => ({ inputModalities: ['text'] })) },
@@ -125,9 +121,8 @@ describe('ConversationManager', () => {
 
     await expect(manager.process(message, downloadPort)).resolves.toEqual({ text: 'Resumed reply', images: [] })
 
-    expect(inspect).toHaveBeenCalledWith(id)
     expect(resume).toHaveBeenCalledWith(expect.objectContaining({ setup: expect.any(Function) }))
-    expect(mount).toHaveBeenCalledWith(expect.anything(), 'minimal')
+    expect(mount).toHaveBeenCalledWith(expect.anything(), 'standard')
     expect(section).toHaveBeenCalledWith(expect.objectContaining({ name: 'channel:wecom', order: 190 }))
     await manager.dispose()
     expect(dispose).toHaveBeenCalledOnce()
@@ -147,7 +142,7 @@ describe('ConversationManager', () => {
       id,
       status: 'idle',
       options: { provider: 'deepseek', model: 'deepseek-chat' },
-      session: { events },
+      session: { get seq() { return events.length }, snapshotEvents: (from = 0) => events.slice(from) },
       ctx: { on: vi.fn(() => vi.fn()), systemPrompt: { section }, tools: { register } },
       followup: vi.fn(() => {
         events.push({
@@ -167,11 +162,10 @@ describe('ConversationManager', () => {
         }
       }),
     }
-    const inspect = vi.fn()
     const resume = vi.fn()
     const create = vi.fn()
     const ctx = {
-      sessionPersistence: { list: vi.fn(async () => [{ id }]), inspect },
+      sessionPersistence: { list: vi.fn(async () => [{ header: { id } }]) },
       agentDefaultModel: { currentSelection: vi.fn() },
       agentPresets: { defaultId: 'standard', mount: vi.fn() },
       llm: { resolveModelInfo: vi.fn(async () => ({ inputModalities: ['text'] })) },
@@ -186,7 +180,6 @@ describe('ConversationManager', () => {
     await expect(manager.process(message, downloadPort)).resolves.toEqual({ text: 'WeCom reply', images: [] })
 
     expect(section).toHaveBeenCalledWith(expect.objectContaining({ name: 'channel:wecom', order: 190 }))
-    expect(inspect).not.toHaveBeenCalled()
     expect(resume).not.toHaveBeenCalled()
     expect(create).not.toHaveBeenCalled()
     expect(agent.whenIdle).toHaveBeenCalledTimes(2)
@@ -204,7 +197,7 @@ describe('ConversationManager', () => {
     const agent = {
       status: 'idle',
       options: { provider: 'deepseek', model: 'deepseek-chat' },
-      session: { events },
+      session: { get seq() { return events.length }, snapshotEvents: (from = 0) => events.slice(from) },
       ctx: { on: vi.fn(() => vi.fn()) },
       followup: vi.fn(() => {
         if (fileTool === undefined) throw new Error('wecom_send_file was not registered')
@@ -277,7 +270,7 @@ describe('ConversationManager', () => {
       const agent = {
         status: 'idle',
         options: { provider: 'deepseek', model: 'deepseek-chat' },
-        session: { events },
+        session: { get seq() { return events.length }, snapshotEvents: (from = 0) => events.slice(from) },
         ctx: { on: vi.fn(() => vi.fn()) },
         followup: vi.fn(() => {
           events.push({

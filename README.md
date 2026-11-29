@@ -1,4 +1,13 @@
-# DeepSeek Harness WeCom
+# dsh-wecom-channel
+
+Maintained fork of [DeepSeek Harness WeCom](https://github.com/sliverp/DeepSeek-harness-wecom),
+ported to the DeepSeek Harness **0.2.x** session API.
+
+> **Why this fork exists** — upstream `0.1.5` targets DSH `0.1.0-rc.7`. On DSH
+> `0.2.x` three session APIs changed (`session.events` removed, `list()` snapshot
+> shape, `inspect()` removed) and each mismatch crashed the entire DSH host on
+> the first inbound WeCom message. See [CHANGELOG.md](./CHANGELOG.md) for the
+> fixes and [FORK.md](./FORK.md) for upstream-tracking rules.
 
 [中文](README.zh.md) | English
 
@@ -34,13 +43,15 @@ An independent out-of-tree [DeepSeek Harness](https://github.com/deepseek-ai/dee
 
 - Node.js 22.19 or later
 - pnpm 10.33.4
-- DeepSeek Harness 0.1.0-rc.7 or later
+- DeepSeek Harness 0.2.2-rc.5 or later
 - A WeCom AI Bot with long connection enabled and a Bot ID/Secret
 
 ## Install from GitHub
 
 ```sh
-pnpm dsh plugin --profile web add github:sliverp/DeepSeek-harness-wecom
+pnpm dsh plugin --profile web add /absolute/path/to/dsh-wecom-channel
+# or from your own repository once published:
+pnpm dsh plugin --profile web add github:<you>/dsh-wecom-channel
 ```
 
 For a local checkout:

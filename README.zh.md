@@ -1,4 +1,12 @@
-# DeepSeek Harness 企微插件
+# dsh-wecom-channel
+
+[DeepSeek Harness WeCom](https://github.com/sliverp/DeepSeek-harness-wecom) 的维护分支，
+已适配 DeepSeek Harness **0.2.x** 会话 API。
+
+> **为什么要这个分支** —— 上游 `0.1.5` 是对着 DSH `0.1.0-rc.7` 写的。DSH `0.2.x` 里三个会话
+> API 变了（`session.events` 移除、`list()` 快照结构改变、`inspect()` 移除），每一处都会在
+> 收到第一条企微消息时把整个 DSH 宿主打崩。修复清单见 [CHANGELOG.md](./CHANGELOG.md)，
+> 上游跟进规则见 [FORK.md](./FORK.md)。
 
 中文 | [English](README.md)
 
